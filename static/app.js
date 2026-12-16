@@ -176,7 +176,7 @@ function pathInput({ value = "", placeholder = "", mode = "file", prompt = "Choo
   const btns = [];
   if (S.state && S.state.can_pick) {
     btns.push(h("button", { class: "btn small", type: "button", onclick: (e) => pick(mode, e.currentTarget) }, mode === "folder" ? "Folder…" : "Choose…"));
-    if (zip) btns.push(h("button", { class: "btn small", type: "button", onclick: (e) => pick("file", e.currentTarget) }, ".zip…"));
+    if (zip) btns.push(h("button", { class: "btn small", type: "button", onclick: (e) => pick("file", e.currentTarget) }, typeof zip === "string" ? zip : ".zip…"));
   }
   const el = h("div", { class: "path-input" }, inp, btns);
   el.input = inp;
@@ -205,6 +205,18 @@ const S = {
   renderSeq: 0,
 };
 const editorDirty = () => S.editor.text != null && S.editor.text !== S.editor.saved;
+
+// ------------------------------------------------------------------------- homework or exam
+/** The open project is an exam: no Gradescope; the scores go to results/exam_scores.csv. */
+const isExam = () => !!(S.ov && S.ov.mode === "exam");
+const MATERIALS = ["problems", "solution", "rubric"];
+/** The materials of the open project: an exam also has students.csv (who wrote which exam). */
+const mats = () => (isExam() ? [...MATERIALS, "students"] : MATERIALS);
+const matFile = (m) => (m === "students" ? "students.csv" : `${m}.md`);
+const kindWord = () => (isExam() ? "exam" : "homework");
+/** What one student handed in: "exam" or "submission". */
+const subWord = () => (isExam() ? "exam" : "submission");
+const filesWord = () => (isExam() ? "four files" : "three files");
 
 // ---------------------------------------------------------------------------------- providers
 // ------------------------------------------------------------------------- AI model pickers
@@ -280,6 +292,46 @@ function quickModelPicker(purpose, after) {
     ? modelSelect({ providers: [g.provider], value: g.prepare_model ? { provider: g.provider, model: g.prepare_model } : null,
       same: `Same as the grading model (${modelName(g.model)})`, onPick })
     : modelSelect({ providers: allProviders().map((p) => p.id), value: { provider: g.provider, model: g.model }, onPick });
+}
+/** grading.harshness: value -> [label, what it means]. */
+const HARSHNESS = {
+  harsh: ["Harsh", "Every flaw costs points, and a correct answer needs the work that supports it."],
+  standard: ["Standard", "The rubric is applied as written."],
+  angelic: ["Angelic", "Only the final answers count: if they are correct, the question gets full points, whatever the work looks like."],
+};
+const harshnessName = (v) => (HARSHNESS[v] || [v])[0];
+/** A <select> of the harshness levels with the meaning of the chosen one below it. onPick may be async. */
+function harshnessSelect(value, onPick) {
+  const sel = h("select", { "aria-label": "Grading harshness" }, Object.entries(HARSHNESS).map(([v, [label]]) =>
+    h("option", { value: v, selected: v === value }, v === "angelic" ? `${label} (default)` : label)));
+  const about = h("div", { class: "faint small model-about" }, HARSHNESS[value][1]);
+  let last = value;
+  sel.addEventListener("change", async () => {
+    about.textContent = HARSHNESS[sel.value][1];
+    try {
+      await onPick(sel.value);
+      last = sel.value;
+    } catch (e) {
+      sel.value = last;
+      about.textContent = HARSHNESS[last][1];
+      fail(e);
+    }
+  });
+  return h("div", { class: "model-pick" }, sel, about);
+}
+/** A harshness menu that saves at once (Grade tab, One-Click). */
+function quickHarshnessPicker(after) {
+  return harshnessSelect(S.ov.config.grading.harshness, async (harshness) => {
+    await POST(P("/harshness"), { harshness });
+    S.ov = await GET(P());
+    toast(`Grading harshness: ${harshnessName(harshness)}.`, "ok", 2500);
+    if (after) await after(); else await renderMain();
+  });
+}
+/** Says so when existing grades were made with another harshness: changing it does not regrade them. */
+function otherHarshnessNote(how) {
+  const n = S.ov.grades.other_harshness;
+  return n ? h("div", { class: "notice small" }, `${plural(n, "existing grade")} ${n === 1 ? "was" : "were"} made with another harshness and ${n === 1 ? "stays" : "stay"} as ${n === 1 ? "it is" : "they are"}. ${how}`) : null;
 }
 const TIER_HINT = "Higher tiers read handwriting and follow physics arguments more reliably, and cost more. To choose, grade a few students with two models and compare them on the Review tab.";
 
@@ -357,6 +409,8 @@ async function jobFinished(t) {
     if (d.project_id && d.project_id === S.pid) {
       S.ov = await GET(P());
       if (d.kind === "prepare" && !editorDirty()) S.editor.text = null;
+      // exam: the materials bring the problems (outline) and the names (students.csv)
+      if ((d.kind === "prepare" || d.kind === "oneclick") && isExam()) { S.roster = null; S.sel = null; S.estimate = null; S.grades = null; }
       if (d.kind === "grade") { S.roster = null; S.estimate = null; }
       if (d.kind === "upload") S.upload.plan = null;
       if (d.kind === "oneclick") {
@@ -430,8 +484,8 @@ function renderTopbar() {
     const k = keyFor(info.id);
     pk.className = `pill ${k.set ? "ok" : "bad"}`;
     pk.textContent = k.set ? `${info.short} API key` : `Add ${info.short} API key`;
-    pk.title = k.set ? `This homework uses ${info.label}. Key ${k.source === "environment" ? `from ${k.env}` : "saved in Settings"} (${k.hint || ""})`
-      : `This homework uses ${info.label}, which needs an API key`;
+    pk.title = k.set ? `This ${kindWord()} uses ${info.label}. Key ${k.source === "environment" ? `from ${k.env}` : "saved in Settings"} (${k.hint || ""})`
+      : `This ${kindWord()} uses ${info.label}, which needs an API key`;
   } else {
     const n = Object.values((S.state && S.state.api_keys) || {}).filter((k) => k.set).length;
     pk.className = `pill ${n ? "ok" : "bad"}`;
@@ -439,6 +493,13 @@ function renderTopbar() {
     pk.title = "AI provider API keys (Claude, OpenAI, Gemini, Muse)";
   }
   const pg = $("#pill-gs");
+  if (S.pid && isExam()) {
+    pg.className = "pill";
+    pg.textContent = "Exam: scores to CSV";
+    pg.title = "Exam scores are not sent to Gradescope: they go to results/exam_scores.csv (Scores tab)";
+    return;
+  }
+  pg.title = "";
   pg.className = `pill ${S.gs == null ? "" : S.gs.logged_in ? "ok" : ""}`;
   pg.textContent = S.gs == null ? "Gradescope …" : S.gs.logged_in ? "Gradescope: logged in" : "Gradescope: not logged in";
 }
@@ -537,13 +598,14 @@ function renderSidebar() {
         h("div", { class: "t" }, p.title),
         h("div", { class: "s", title: p.path }, `…/${p.path.split("/").slice(-2).join("/")}`),
         p.error ? h("div", { class: "chips" }, chip("cannot read", "bad")) : h("div", { class: "chips" },
+          p.mode === "exam" ? chip("exam") : null,
           p.approved ? chip("reviewed", "ok") : Object.values(p.materials || {}).every(Boolean) ? chip("ready", "accent") : chip("materials", "warn"),
           g.graded ? chip(`${g.graded} graded`, "accent") : null,
           g.pending ? chip(`${g.pending} to review`, "warn") : null));
-    }) : h("div", { class: "muted small", style: "padding:10px" }, "No homework yet."));
+    }) : h("div", { class: "muted small", style: "padding:10px" }, "No homework or exams yet."));
   side.replaceChildren(
-    h("div", { class: "side-head" }, h("h3", {}, "Homework"), grow(),
-      h("button", { class: "btn small primary", type: "button", onclick: newHomeworkModal }, "+ New")),
+    h("div", { class: "side-head" }, h("h3", {}, "Homework & exams"), grow(),
+      h("button", { class: "btn small primary", type: "button", onclick: newChooser }, "+ New")),
     list,
     h("div", { class: "side-foot" },
       h("div", {}, "Homework folder"),
@@ -565,7 +627,7 @@ async function onRoute() {
   const r = parseHash();
   const leavingEditor = S.tab === "materials" && (r.pid !== S.pid || r.tab !== "materials");
   if (leavingEditor && editorDirty()) {
-    if (!window.confirm(`You have unsaved changes in ${S.editor.name}.md. Leave without saving?`)) {
+    if (!window.confirm(`You have unsaved changes in ${matFile(S.editor.name)}. Leave without saving?`)) {
       history.replaceState(null, "", S.lastHash || "#/");
       return;
     }
@@ -579,7 +641,8 @@ async function onRoute() {
     S.upload.plan = S.upload.rubricActions = null;
     S.upload.opts.upload_comments = null;
     S.editor = { pid: null, name: "problems", text: null, saved: null, exists: false, mode: S.editor.mode };
-    if (S.pid) refreshGs();
+    const summary = ((S.state && S.state.projects) || []).find((p) => p.id === S.pid);
+    if (S.pid && !(summary && summary.mode === "exam")) refreshGs(); // exams never talk to Gradescope
   }
   const newTab = r.tab || "materials";
   if (newTab !== S.tab || r.pid !== S.lastPid) $("#main").scrollTop = 0;
@@ -598,8 +661,11 @@ const TABS = {
   grade: { label: "Grade", n: 2, render: renderGrade },
   review: { label: "Review", n: 3, render: renderReview },
   upload: { label: "Upload", n: 4, render: renderUpload },
+  scores: { label: "Scores", n: 4, render: renderScores },
   settings: { label: "Settings", render: renderSettings },
 };
+/** The tabs of the open project: an exam has Scores (its CSV) where homework has Upload (Gradescope). */
+const tabKeys = () => Object.keys(TABS).filter((k) => k !== (isExam() ? "upload" : "scores"));
 
 async function renderMain() {
   const main = $("#main");
@@ -618,6 +684,11 @@ async function renderMain() {
     }
   }
   if (seq !== S.renderSeq) return;
+  if (!tabKeys().includes(S.tab)) { // e.g. a link to Upload for an exam
+    S.tab = { upload: "scores", scores: "upload" }[S.tab] || "materials";
+    history.replaceState(null, "", `#/p/${S.pid}/${S.tab}`);
+    S.lastHash = location.hash;
+  }
   const body = h("div", {});
   renderTopbar();
   main.replaceChildren(...kids(projectHeader(), tabsNav(), oneClickPanel(), body));
@@ -635,11 +706,14 @@ function renderTabsOnly() {
 function projectHeader() {
   const ov = S.ov;
   return h("div", { class: "phead" },
-    h("div", { class: "grow" }, h("h1", {}, ov.title), h("div", { class: "path" }, ov.root)),
+    h("div", { class: "grow" }, h("h1", {}, ov.title, isExam() ? h("span", { class: "chip accent", style: "margin-left:10px;vertical-align:middle" }, "exam") : null),
+      h("div", { class: "path" }, ov.root)),
     h("button", { class: "btn small", type: "button", onclick: () => reveal("project") }, "Show in Finder"),
+    h("button", { class: "btn small", type: "button", id: "btn-harshness", title: "How strictly the AI grades. Click to change it on the Grade tab.", onclick: () => go("grade") },
+      "Harshness: ", h("b", {}, harshnessName(ov.config.grading.harshness))),
     h("button", {
       class: "btn primary", type: "button", disabled: !!runningJob(), id: "btn-oneclick",
-      title: "Materials → grade → report → upload to Gradescope, with no review in between",
+      title: isExam() ? "Materials → grade → exam_scores.csv, with no review in between" : "Materials → grade → report → upload to Gradescope, with no review in between",
       onclick: (e) => withBusy(e.currentTarget, () => oneClickModal()),
     }, "⚡ One-Click Grading"));
 }
@@ -650,8 +724,9 @@ function tabsNav() {
     grade: ov.grades.graded > 0,
     review: ov.grades.graded > 0 && ov.grades.pending === 0,
     upload: false,
+    scores: !!(ov.report && ov.report.csv),
   };
-  return h("nav", { class: "tabs" }, Object.entries(TABS).map(([key, t]) =>
+  return h("nav", { class: "tabs" }, tabKeys().map((key) => [key, TABS[key]]).map(([key, t]) =>
     h("a", { class: `tab${S.tab === key ? " active" : ""}`, href: `#/p/${S.pid}/${key}` },
       t.n ? h("span", { class: `num${done[key] && S.tab !== key ? " done" : ""}` }, done[key] && S.tab !== key ? "✓" : t.n) : null,
       t.label,
@@ -675,19 +750,21 @@ function welcome() {
   return h("div", { class: "welcome" },
     h("h1", {}, "AutoGrader"),
     h("p", { class: "muted" }, "AI-assisted grading of physics homework from Gradescope, with Claude, OpenAI, Gemini or Meta's Muse. Go step by step and look at whatever you want, or let ⚡ One-Click Grading do all five steps at once."),
+    h("p", { class: "muted small" }, "Exams work the same way with just two inputs, the exam and the students' scanned answers; instead of going to Gradescope, the scores are saved to a spreadsheet (exam_scores.csv: name, section, UID, each problem and the total)."),
     h("div", { class: "steps" }, steps.map(([t, d], i) => h("div", { class: "step" }, h("span", { class: "n" }, `STEP ${i + 1}`), h("b", {}, t), h("p", {}, d)))),
     !anyKey ? h("div", { class: "notice warn", style: "margin-bottom:14px" },
       h("b", {}, "Add an API key first. "), "The AI (Claude, OpenAI, Gemini or Muse) needs it to read and grade. ",
       h("a", { href: "#", onclick: (e) => { e.preventDefault(); settingsModal(); } }, "Open Settings")) : null,
     h("div", { class: "row" },
       h("button", { class: "btn primary", type: "button", onclick: newHomeworkModal }, "+ New homework"),
-      h("button", { class: "btn", type: "button", onclick: openExistingModal }, "Open a homework folder…")),
+      h("button", { class: "btn primary", type: "button", onclick: newExamModal }, "+ New exam"),
+      h("button", { class: "btn", type: "button", onclick: openExistingModal }, "Open a folder…")),
     projects.length ? h("div", { class: "card", style: "margin-top:22px" },
-      h("div", { class: "card-head" }, h("h2", {}, "Your homework")),
+      h("div", { class: "card-head" }, h("h2", {}, "Your homework and exams")),
       h("div", { class: "card-body" }, h("table", { class: "tbl" },
-        h("thead", {}, h("tr", {}, h("th", {}, "Homework"), h("th", {}, "Materials"), h("th", { class: "num" }, "Graded"), h("th", { class: "num" }, "To review"), h("th", {}, ""))),
+        h("thead", {}, h("tr", {}, h("th", {}, "Homework / exam"), h("th", {}, "Materials"), h("th", { class: "num" }, "Graded"), h("th", { class: "num" }, "To review"), h("th", {}, ""))),
         h("tbody", {}, projects.map((p) => h("tr", {},
-          h("td", {}, h("a", { href: `#/p/${p.id}/${defaultTab(p)}` }, p.title)),
+          h("td", {}, h("a", { href: `#/p/${p.id}/${defaultTab(p)}` }, p.title), p.mode === "exam" ? h("span", { style: "margin-left:6px" }, chip("exam")) : null),
           h("td", {}, p.error ? chip("can't read", "bad") : p.approved ? chip("reviewed", "ok") : Object.values(p.materials || {}).every(Boolean) ? chip("ready", "accent") : chip("missing", "warn")),
           h("td", { class: "num" }, (p.grades || {}).graded || 0),
           h("td", { class: "num" }, (p.grades || {}).pending || 0),
@@ -700,10 +777,11 @@ function welcome() {
 /** Delete a homework: its folder goes to the Trash (or, for one opened from elsewhere, it can just leave the list). */
 function deleteHomeworkModal(p) {
   const g = p.grades || {};
+  const exam = p.mode === "exam";
   const what = [
-    "the materials (problems, solution, rubric)",
-    g.graded ? `${plural(g.graded, "AI grade")}${g.submissions ? ` for ${plural(g.submissions, "student")}` : ""}` : null,
-    "the report and the Gradescope exports copied into it",
+    exam ? "the materials (problems, solution, rubric, students.csv)" : "the materials (problems, solution, rubric)",
+    g.graded ? `${plural(g.graded, "AI grade")}${g.submissions ? ` for ${plural(g.submissions, exam ? "exam" : "student")}` : ""}` : null,
+    exam ? "the report, exam_scores.csv and the files copied into it" : "the report and the Gradescope exports copied into it",
   ].filter(Boolean);
   const busy = runningJob(p.id);
   const done = async (r, msg) => {
@@ -742,12 +820,46 @@ function deleteHomeworkModal(p) {
 }
 
 // -------------------------------------------------------------------------- new homework
+/** A list of file paths (edited in place) with "Add files…" and a box to paste a path. */
+function fileListInput(list, prompt) {
+  const ul = h("ul", { class: "file-list" });
+  const draw = () => ul.replaceChildren(...list.map((p, i) => h("li", {}, h("span", { class: "name", title: p }, p.split("/").pop()),
+    h("button", { class: "icon-btn", type: "button", "aria-label": "Remove", onclick: () => { list.splice(i, 1); draw(); } }, "×"))));
+  const typed = h("input", { type: "text", placeholder: "or paste a file path and press Enter", spellcheck: "false" });
+  typed.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && typed.value.trim()) { e.preventDefault(); list.push(typed.value.trim()); typed.value = ""; draw(); }
+  });
+  return h("div", { class: "col", style: "gap:4px" }, ul,
+    h("div", { class: "row" },
+      S.state.can_pick ? h("button", {
+        class: "btn small", type: "button",
+        onclick: (e) => withBusy(e.currentTarget, async () => {
+          const r = await POST("/api/pick", { mode: "files", prompt });
+          list.push(...r.paths);
+          draw();
+        }),
+      }, "Add files…") : null,
+      h("div", { class: "grow" }, typed)));
+}
+/** "+ New": homework (Gradescope) or exam (CSV). */
+function newChooser() {
+  let close = () => {};
+  const opt = (title, text, open) => h("button", { class: "choice", type: "button", onclick: () => { close(); open(); } },
+    h("b", {}, title), h("span", { class: "muted small" }, text));
+  close = modal({
+    title: "New",
+    body: h("div", { class: "choices" },
+      opt("Homework", "From a Gradescope assignment (its grades CSV and submissions export). The grades are uploaded back to Gradescope.", newHomeworkModal),
+      opt("Exam", "Needs only the exam and the students' answers (PDFs). The scores go to a CSV: name, section, UID, each problem and the total.", newExamModal)),
+    actions: [{ label: "Cancel" }],
+  });
+}
 function slug(s) {
   return s.trim().replace(/[^\w.-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 60);
 }
 function newHomeworkModal() {
   const last = S.state.last_model && findModel(S.state.last_model.model) ? S.state.last_model : null;
-  const F = { scores_csv: "", submissions_dir: "", evaluations_dir: "", course: "", assignment: "", level: "graduate", scoring: "negative", course_id: "", folder: "", problems: [], solutions: [], rubric: [], default_points: S.state.default_points || 20,
+  const F = { scores_csv: "", submissions_dir: "", evaluations_dir: "", course: "", assignment: "", level: "graduate", scoring: "negative", harshness: "angelic", course_id: "", folder: "", problems: [], solutions: [], rubric: [],
     provider: last ? last.provider : "anthropic", model: last ? last.model : provInfo("anthropic").default_model };
   const keyHint = h("span", {});
   const drawKeyHint = () => keyHint.replaceChildren(...kids(keyFor(F.provider).set ? "" : h("span", { class: "warn-text" }, `No ${provInfo(F.provider).label} API key yet: add it under Settings before grading. `),
@@ -766,26 +878,7 @@ function newHomeworkModal() {
   const courseInput = h("input", { type: "text", placeholder: "e.g. PHYS 580" });
   courseInput.addEventListener("input", () => { F.course = courseInput.value; autoFolder(); });
 
-  const fileList = (kind) => {
-    const ul = h("ul", { class: "file-list" });
-    const draw = () => ul.replaceChildren(...F[kind].map((p, i) => h("li", {}, h("span", { class: "name", title: p }, p.split("/").pop()),
-      h("button", { class: "icon-btn", type: "button", "aria-label": "Remove", onclick: () => { F[kind].splice(i, 1); draw(); } }, "×"))));
-    const typed = h("input", { type: "text", placeholder: "or paste a file path and press Enter", spellcheck: "false" });
-    typed.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && typed.value.trim()) { e.preventDefault(); F[kind].push(typed.value.trim()); typed.value = ""; draw(); }
-    });
-    return h("div", { class: "col", style: "gap:4px" }, ul,
-      h("div", { class: "row" },
-        S.state.can_pick ? h("button", {
-          class: "btn small", type: "button",
-          onclick: (e) => withBusy(e.currentTarget, async () => {
-            const r = await POST("/api/pick", { mode: "files", prompt: `Choose ${kind} files` });
-            F[kind].push(...r.paths);
-            draw();
-          }),
-        }, "Add files…") : null,
-        h("div", { class: "grow" }, typed)));
-  };
+  const fileList = (kind) => fileListInput(F[kind], `Choose ${kind} files`);
 
   const body = h("div", { class: "stack" },
     h("p", { class: "muted small" }, "On Gradescope, open the assignment and download: Review Grades → Download Grades (CSV), and Export Submissions (zip). Export Evaluations is optional (it has the existing rubric and makes uploading faster)."),
@@ -808,11 +901,10 @@ function newHomeworkModal() {
       field("Level", h("select", { onchange: (e) => { F.level = e.target.value; } }, h("option", { value: "graduate" }, "Graduate"), h("option", { value: "undergraduate" }, "Undergraduate"))),
       field("Rubric scoring", h("select", { onchange: (e) => { F.scoring = e.target.value; } }, h("option", { value: "negative" }, "Negative (deduct from full marks)"), h("option", { value: "positive" }, "Positive (earn points per item)"))),
       field("Gradescope course ID (optional now)", h("input", { type: "text", inputmode: "numeric", placeholder: "number in gradescope.com/courses/…", oninput: (e) => { F.course_id = e.target.value.trim(); } })),
-      field("Points per problem", h("input", { type: "number", min: "0", step: "any", value: F.default_points, oninput: (e) => { F.default_points = e.target.value; } }),
-        "Used when Gradescope set no point values (it then lists every question at 1 pt). Change each problem's points later on the Materials tab."),
       field("Folder name", folderInput, `Created in ${S.state.workspace}`)),
     field("AI model", modelSelect({ providers: allProviders().map((x) => x.id), value: { provider: F.provider, model: F.model },
       onPick: (v) => { F.provider = v.provider; F.model = v.model; drawKeyHint(); } }), keyHint),
+    field("Grading harshness", harshnessSelect(F.harshness, (v) => { F.harshness = v; }), "Change it any time on the Grade tab."),
     h("div", { class: "sep" }),
     field("Problem statement (needed before grading)", fileList("problems"), "PDF, images, LaTeX, Markdown or text. You can also add it later."),
     field("Solutions, optional", fileList("solutions")),
@@ -846,13 +938,90 @@ function newHomeworkModal() {
     ],
   });
 }
+function newExamModal() {
+  const last = S.state.last_model && findModel(S.state.last_model.model) ? S.state.last_model : null;
+  const F = { mode: "exam", answers: "", pages_per_exam: "", course: "", assignment: "", level: "graduate", scoring: "negative", harshness: "angelic", folder: "",
+    problems: [], solutions: [], rubric: [], students: [],
+    provider: last ? last.provider : "anthropic", model: last ? last.model : provInfo("anthropic").default_model };
+  const keyHint = h("span", {});
+  const drawKeyHint = () => keyHint.replaceChildren(...kids(keyFor(F.provider).set ? "" : h("span", { class: "warn-text" }, `No ${provInfo(F.provider).label} API key yet: add it under Settings before grading. `),
+    "Change it any time on the Grade tab."));
+  drawKeyHint();
+  let folderTouched = false;
+  const folderInput = h("input", { type: "text", placeholder: "e.g. PHYS580_Midterm", spellcheck: "false" });
+  const nameInput = h("input", { type: "text", placeholder: "e.g. Midterm 1" });
+  const courseInput = h("input", { type: "text", placeholder: "e.g. PHYS 580" });
+  const autoFolder = () => {
+    if (folderTouched) return;
+    F.folder = slug(`${F.course} ${F.assignment}`.replace(/\s+/g, " "));
+    folderInput.value = F.folder;
+  };
+  folderInput.addEventListener("input", () => { folderTouched = true; F.folder = folderInput.value.trim(); });
+  let nameTouched = false;
+  nameInput.addEventListener("input", () => { nameTouched = true; F.assignment = nameInput.value; autoFolder(); });
+  courseInput.addEventListener("input", () => { F.course = courseInput.value; autoFolder(); });
+  const pagesInput = h("input", { type: "number", min: "1", step: "1", placeholder: "one PDF per student", oninput: (e) => { F.pages_per_exam = e.target.value.trim(); } });
+  const pagesField = field("Pages per exam", pagesInput, "Only for one PDF with every exam scanned back to back: how many pages each student's exam has.");
+  pagesField.hidden = true;
+  const body = h("div", { class: "stack" },
+    h("p", { class: "muted small", style: "margin:0" }, "Only two things are needed: the exam and the students' answers. The rest is optional: without a solution or rubric the AI writes them, and without a class list it reads each student's name, UID and section from their exam. Nothing is sent to Gradescope; the scores are saved to results/exam_scores.csv."),
+    field("Exam (the questions)", fileListInput(F.problems, "Choose the exam"), "PDF, images, LaTeX, Markdown or text. Points are read from it when it shows them; you can set each problem's points once the materials are made."),
+    field("Students' answers", pathInput({
+      placeholder: "folder, .zip, or one PDF", mode: "folder", zip: "File…", prompt: "Choose the students' answers (a folder of PDFs, a .zip, or one PDF)",
+      onChange: (v) => {
+        F.answers = v;
+        pagesField.hidden = !/\.pdf$/i.test(v);
+        if (!nameTouched) { // follows the path (typed or chosen) until you type a name yourself
+          nameInput.value = F.assignment = v.split("/").pop().replace(/\.(zip|pdf)$/i, "").replace(/[_-]+/g, " ").trim();
+          autoFolder();
+        }
+      },
+    }), "One PDF per student (a folder or .zip of them; a Gradescope submissions export works too), or one PDF of every exam scanned back to back."),
+    pagesField,
+    h("div", { class: "grid2" },
+      field("Course", courseInput),
+      field("Exam name", nameInput),
+      field("Level", h("select", { onchange: (e) => { F.level = e.target.value; } }, h("option", { value: "graduate" }, "Graduate"), h("option", { value: "undergraduate" }, "Undergraduate"))),
+      field("Rubric scoring", h("select", { onchange: (e) => { F.scoring = e.target.value; } }, h("option", { value: "negative" }, "Negative (deduct from full marks)"), h("option", { value: "positive" }, "Positive (earn points per item)"))),
+      field("Folder name", folderInput, `Created in ${S.state.workspace}`)),
+    field("AI model", modelSelect({ providers: allProviders().map((x) => x.id), value: { provider: F.provider, model: F.model },
+      onPick: (v) => { F.provider = v.provider; F.model = v.model; drawKeyHint(); } }), keyHint),
+    field("Grading harshness", harshnessSelect(F.harshness, (v) => { F.harshness = v; }), "Change it any time on the Grade tab."),
+    h("div", { class: "sep" }),
+    field("Class list, optional", fileListInput(F.students, "Choose the class list (CSV)"), "A CSV with the students' names, UIDs and sections (e.g. from Canvas). It stays on this computer and is only used to match the names read on the exams."),
+    field("Solutions, optional", fileListInput(F.solutions, "Choose solutions files")),
+    field("Rubric, optional", fileListInput(F.rubric, "Choose rubric files")));
+  const create = async (oneClick) => {
+    if (!F.folder) F.folder = folderInput.value.trim();
+    if (!F.answers) throw new Error("Choose the students' answers: a folder or .zip of PDFs, or one PDF.");
+    if (!F.problems.length && !(await confirmBox("No exam?", "The AI needs the exam to write the solution and rubric and to grade. Create it anyway and add the exam on the Materials tab?", "Create anyway"))) return "keep";
+    const r = await POST("/api/projects", { ...F, pages_per_exam: pagesField.hidden ? "" : F.pages_per_exam });
+    S.state = r.state;
+    renderSidebar();
+    toast("Exam created.", "ok");
+    location.hash = `#/p/${r.id}/materials`;
+    if (oneClick) {
+      await onRoute();
+      oneClickModal().catch(fail);
+    }
+    return true;
+  };
+  modal({
+    title: "New exam", wide: true, body,
+    actions: [
+      { label: "Cancel" },
+      { label: "Create exam", onClick: () => create(false) },
+      { label: "Create, then ⚡ One-Click Grading…", kind: "primary", onClick: () => create(true) },
+    ],
+  });
+}
 function openExistingModal() {
   let path = "";
   modal({
-    title: "Open a homework folder",
+    title: "Open a homework or exam folder",
     body: h("div", { class: "stack" },
       h("p", { class: "muted small" }, "Choose a folder that contains an autograder.yaml (made by AutoGrader before)."),
-      pathInput({ mode: "folder", prompt: "Choose a homework folder", onChange: (v) => { path = v; } })),
+      pathInput({ mode: "folder", prompt: "Choose a homework or exam folder", onChange: (v) => { path = v; } })),
     actions: [
       { label: "Cancel" },
       {
@@ -871,11 +1040,14 @@ function openExistingModal() {
 
 // ---------------------------------------------------------------------------- one-click
 const OC_STEPS = [["materials", "Materials"], ["grade", "Grade"], ["review", "Review (skipped)"], ["report", "Report"], ["upload", "Upload"]];
+const ocSteps = () => (isExam() ? [...OC_STEPS.slice(0, 3), ["report", "Score sheet"]] : OC_STEPS);
+const MADE_LABEL = { questions: "problem list", points: "points", students: "students.csv" };
 
 function fillSteps(el, d) {
-  const cur = OC_STEPS.findIndex(([k]) => k === d.step);
+  const steps = ocSteps();
+  const cur = steps.findIndex(([k]) => k === d.step);
   const upload = d.result && d.result.steps ? d.result.steps.upload : undefined;
-  el.replaceChildren(...OC_STEPS.map(([k, label], i) => {
+  el.replaceChildren(...steps.map(([k, label], i) => {
     let st = "todo";
     if (d.status === "done" && !(d.result && d.result.stopped)) st = k === "upload" && upload === null ? "off" : "done";
     else if (i < cur) st = "done";
@@ -889,14 +1061,16 @@ function oneClickSummary(d) {
   const st = r.steps;
   const bits = [];
   const made = Object.keys(st.materials || {});
-  bits.push(made.length ? `materials: ${made.map((m) => `${m}.md`).join(", ")} created` : "materials already there");
+  bits.push(made.length ? `materials: ${made.map((m) => MADE_LABEL[m] || `${m}.md`).join(", ")} created` : "materials already there");
   if (st.grade) bits.push(`${st.grade.graded} graded${st.grade.errors ? `, ${st.grade.errors} failed` : ""}`);
   if (st.review && st.review.flagged) bits.push(`${st.review.flagged} flagged (not reviewed)`);
   if (st.upload) bits.push(`${st.upload.verified} uploaded and verified${st.upload.failed ? `, ${st.upload.failed} with problems` : ""}${st.upload.plan.error ? `, ${st.upload.plan.error} not uploadable` : ""}`);
-  else if (st.upload === null) bits.push("not uploaded");
+  else if (st.upload === null && !isExam()) bits.push("not uploaded");
+  if (isExam() && st.report) bits.push("scores in results/exam_scores.csv");
   if (r.cost != null) bits.push(`API cost ≈ ${money(r.cost)}`);
   return h("div", { class: "row small", style: "margin-top:8px" }, h("span", { class: "muted" }, bits.join(" · ")), grow(),
     h("a", { href: `#/p/${S.pid}/review` }, "Look at the grades →"),
+    isExam() && st.report ? h("a", { href: `#/p/${S.pid}/scores` }, "Score sheet →") : null,
     st.upload ? h("a", { href: `#/p/${S.pid}/upload` }, "Upload tab →") : null);
 }
 function oneClickPanel() {
@@ -912,19 +1086,21 @@ function oneClickPanel() {
 async function oneClickModal() {
   const ov = S.ov;
   const cfg = ov.config;
+  const exam = isExam();
   if (!S.roster) {
-    try { S.roster = await GET(P("/roster")); } catch (e) { throw new Error(`${e.message} Check the Gradescope export paths in Settings.`); }
+    try { S.roster = await GET(P("/roster")); } catch (e) { throw new Error(exam ? e.message : `${e.message} Check the Gradescope export paths in Settings.`); }
   }
-  if (S.gs == null) await refreshGs();
+  if (S.gs == null && !exam) await refreshGs();
   const R = S.roster;
   const secs = Object.keys(R.sections);
   const def = (R.default_sections || []).filter((x) => secs.includes(x));
-  const canUpload = !!(cfg.gradescope.course_id && S.gs && S.gs.logged_in);
+  const canUpload = !exam && !!(cfg.gradescope.course_id && S.gs && S.gs.logged_in);
   const F = {
     sections: new Set(def.length ? def : secs), upload: canUpload,
     upload_comments: cfg.gradescope.upload_comments !== false, overwrite: false, create_rubric_items: true,
+    no_answer_full: (cfg.grading.one_click_no_answer || "full") === "full",
   };
-  const missing = MATERIALS.filter((m) => !ov.materials[m].exists);
+  const missing = mats().filter((m) => !ov.materials[m].exists);
   const haveProblems = ov.inputs.problems.files.length > 0 || ov.materials.problems.exists;
   const chosen = () => R.submissions.filter((x) => x.pdf && (x.sections.length ? x.sections.some((k) => F.sections.has(k)) : F.sections.has("(none)")));
   const countEl = h("div", { class: "muted small" });
@@ -932,13 +1108,13 @@ async function oneClickModal() {
   let startBtn = null;
   const update = () => {
     const n = chosen().length;
-    countEl.textContent = `${plural(n, "submission")} selected · ${plural(R.questions.length, "question")} each. Questions that already have a grade are kept, not redone.`;
+    countEl.textContent = `${plural(n, subWord())} selected · ${R.questions.length ? `${plural(R.questions.length, "question")} each` : "the questions are read from the exam"}. Questions that already have a grade are kept, not redone.`;
     uploadOpts.hidden = !F.upload;
     startBtn = startBtn || $(".modal-foot .btn.oc-start");
     if (startBtn) {
       startBtn.disabled = !n || !haveProblems || !keyFor().set || !!runningJob();
       startBtn.className = `btn oc-start ${F.upload ? "danger" : "primary"}`;
-      startBtn.textContent = F.upload ? "Grade and upload" : "Grade (no upload)";
+      startBtn.textContent = exam ? "Grade and make the score sheet" : F.upload ? "Grade and upload" : "Grade (no upload)";
     }
   };
   const chk = (key, label, hint, disabled = false) => h("label", { class: "check", title: hint || "" },
@@ -949,6 +1125,7 @@ async function oneClickModal() {
     return {
       sections: all ? [] : real.length ? real : ["\u0000none"], include_unassigned: F.sections.has("(none)"),
       upload: F.upload, upload_comments: F.upload_comments, overwrite: F.overwrite, create_rubric_items: F.create_rubric_items,
+      no_answer: F.no_answer_full ? "full" : "hold",
     };
   };
   const secChips = h("div", { class: "sel-chips" }, Object.entries(R.sections).map(([k, n]) => {
@@ -967,18 +1144,22 @@ async function oneClickModal() {
   const gradeLi = h("li", {});
   const keyNote = h("div", {});
   const pickHost = h("div", { class: "model-grid" });
+  const harshNote = h("div", {});
   const drawModels = () => {
     const g = S.ov.config.grading;
     const info = provInfo();
-    matLi.replaceChildren(...kids(h("b", {}, "Materials: "), missing.length ? `${modelName(g.prepare_model || g.model)} creates ${missing.map((x) => `${x}.md`).join(", ")} from your files.` : "problems.md, solution.md and rubric.md are used as they are.",
-      ov.points && ov.points.questions.length ? h("span", { class: "muted" }, ` Points: ${pointsSummary(ov.points)} (`,
-        h("a", { href: `#/p/${S.pid}/materials`, onclick: () => closeM() }, "change"), ").") : null));
-    gradeLi.replaceChildren(h("b", {}, "Grade: "), `${modelName(g.model)} (${g.effort} effort) grades every selected question.`);
+    matLi.replaceChildren(...kids(h("b", {}, "Materials: "), missing.length ? `${modelName(g.prepare_model || g.model)} creates ${missing.map(matFile).join(", ")} from your files${exam && missing.includes("students") ? " (students.csv: each student's name, UID and section, read from the first page of their exam)" : ""}.`
+      : `${mats().map(matFile).join(", ")} are used as they are.`,
+      ov.points && ov.points.questions.length && !ov.points.unset.length ? h("span", { class: "muted" }, ` Points: ${pointsSummary(ov.points)} (`,
+        h("a", { href: `#/p/${S.pid}/materials`, onclick: () => closeM() }, "change"), ").") : h("span", { id: "oc-points" }, " ", h("b", {}, "Points: "), pointsPlan(ov.points))));
+    gradeLi.replaceChildren(h("b", {}, "Grade: "), `${modelName(g.model)} (${g.effort} effort) grades every selected question. Harshness: ${harshnessName(g.harshness)}.`);
     keyNote.replaceChildren(...kids(!keyFor().set ? h("div", { class: "notice warn small" }, `No ${info.label} API key yet. `, h("a", { href: "#", onclick: (e) => { e.preventDefault(); settingsModal(); } }, "Add one in Settings"), ".") : null));
     const after = async () => { estEl.replaceChildren(); drawModels(); update(); renderMain().catch(fail); };
     pickHost.replaceChildren(...kids(
       field("Grading model", quickModelPicker("grade", after)),
+      field("Grading harshness", quickHarshnessPicker(after)),
       missing.length ? field("Model for the materials", quickModelPicker("prepare", after)) : null));
+    harshNote.replaceChildren(...kids(otherHarshnessNote("To regrade, use the Grade tab.")));
   };
   const estBtn = ov.materials.rubric.exists ? h("button", {
     class: "btn small", type: "button",
@@ -994,26 +1175,38 @@ async function oneClickModal() {
   const m = modal({
     title: "⚡ One-Click Grading", wide: true,
     body: h("div", { class: "stack" },
-      h("p", { class: "muted small", style: "margin:0" }, "All five steps in one go, without stopping for review. Everything stays editable afterwards: look at any grade on the Review tab, change it, and upload again."),
+      h("p", { class: "muted small", style: "margin:0" }, exam
+        ? "All four steps in one go, without stopping for review. Everything stays editable afterwards: look at any grade on the Review tab, change it, and save the score sheet again (Scores tab)."
+        : "All five steps in one go, without stopping for review. Everything stays editable afterwards: look at any grade on the Review tab, change it, and upload again."),
       h("ol", { class: "oc-list small" },
         matLi,
         gradeLi,
-        h("li", {}, h("b", {}, "Review: "), "skipped. Grades the AI flags are used as they are and stay marked on the Review tab."),
-        h("li", {}, h("b", {}, "Report: "), "results/report.html and results/grades.csv."),
-        h("li", {}, h("b", {}, "Upload: "), "optional. Rubric items Gradescope does not have yet are created first (like Create missing items on the Upload tab); then the grades are written and each one is read back to check it.")),
+        exam
+          ? h("li", {}, h("b", {}, "Review: "), "skipped. Grades the AI flags are used as they are and stay marked on the Review tab. A problem the student left blank scores 0.")
+          : h("li", {}, h("b", {}, "Review: "), "skipped. Grades the AI flags are used as they are and stay marked on the Review tab. Where the AI found no answer: see below."),
+        exam
+          ? h("li", {}, h("b", {}, "Score sheet: "), "results/exam_scores.csv (name, section, UID, each problem's score and the total) and results/report.html. Nothing is sent to Gradescope.")
+          : h("li", {}, h("b", {}, "Report: "), "results/report.html and results/grades.csv."),
+        exam ? null : h("li", {}, h("b", {}, "Upload: "), "optional. Rubric items Gradescope does not have yet are created first (like Create missing items on the Upload tab); then the grades are written and each one is read back to check it.")),
       pickHost,
+      harshNote,
       keyNote,
-      !haveProblems ? h("div", { class: "notice bad small" }, "Add the problem statement first (Materials tab → Your files).") : null,
-      gradescopePointsNotice(ov.points, " Grading still runs; upload those questions once the values match (run One-Click again: nothing is regraded)."),
+      !haveProblems ? h("div", { class: "notice bad small" }, exam ? "Add the exam first (Materials tab → Your files)." : "Add the problem statement first (Materials tab → Your files).") : null,
+      !exam && ov.points && ov.points.unset.length && ov.points.gradescope_unset ? h("div", { class: "notice small" }, h("b", {}, "Gradescope has no points yet: "),
+        "it takes grades only for questions with the same points as here, and AutoGrader can't set them there. This run grades everything. Then set the points shown on the Materials tab in Gradescope (the assignment's Edit Outline page) and run One-Click again to upload; nothing is regraded.") : null,
+      exam ? null : gradescopePointsNotice(ov.points, " Grading still runs; upload those questions once the values match (run One-Click again: nothing is regraded)."),
       h("div", { class: "row" }, h("b", { class: "small" }, "Sections"), secChips),
       countEl,
-      h("div", { class: "sep" }),
-      chk("upload", "Upload the grades to Gradescope", "", !canUpload),
-      !canUpload ? h("div", { class: "faint small", style: "margin-left:24px" },
+      exam ? null : chk("no_answer_full", "Give full score where the AI found no answer",
+        "On: a question whose answer the AI could not find in the student's pages gets full score (saved as a grade by One-Click; change it on the Review tab). Off: it is left for you to grade and is not uploaded until you do. The default is set on the Settings tab."),
+      exam ? null : h("div", { class: "faint small", style: "margin:-6px 0 0 24px" }, "Saved as a grade by One-Click, which you can change on the Review tab. Off: those questions wait for you and are not uploaded. Default: Settings tab."),
+      exam ? null : h("div", { class: "sep" }),
+      exam ? null : chk("upload", "Upload the grades to Gradescope", "", !canUpload),
+      !canUpload && !exam ? h("div", { class: "faint small", style: "margin-left:24px" },
         !cfg.gradescope.course_id ? "Uploading needs the Gradescope course ID" : "Uploading needs a Gradescope login", ": ",
         h("a", { href: `#/p/${S.pid}/upload`, onclick: () => closeM() }, "set it up on the Upload tab"), ".") : null,
-      uploadOpts,
-      h("div", { class: "notice small" }, "Questions where the AI found no answer are not uploaded as a 0: they are listed at the end for you to look at. The AI's grades can be wrong; spot-check the report."),
+      exam ? null : uploadOpts,
+      h("div", { class: "notice small" }, "The AI's grades can be wrong; spot-check the report."),
       h("div", { class: "row" }, estBtn, estEl)),
     actions: [
       { label: "Cancel" },
@@ -1036,12 +1229,18 @@ async function oneClickModal() {
 }
 
 // ------------------------------------------------------------------------------ materials
-const MATERIALS = ["problems", "solution", "rubric"];
 const KIND_INFO = {
   problems: { label: "Problem statement", required: true, hint: "Required. PDF, images, LaTeX, Markdown or text." },
   solutions: { label: "Solutions", hint: "Optional. Without one, the AI writes a worked solution." },
   rubric: { label: "Rubric", hint: "Optional. Without one, the AI drafts a rubric (you can edit it)." },
 };
+const EXAM_KIND_INFO = {
+  problems: { label: "Exam", required: true, hint: "Required. The exam itself (the questions, with their points if it shows them): PDF, images, LaTeX, Markdown or text." },
+  solutions: KIND_INFO.solutions,
+  rubric: KIND_INFO.rubric,
+  students: { label: "Class list", hint: "Optional. A CSV of the class (name, UID, section, email), e.g. exported from Canvas. It stays on this computer: it is only used to match the names the AI reads on the exams, and is never sent to the AI." },
+};
+const kindInfo = () => (isExam() ? EXAM_KIND_INFO : KIND_INFO);
 
 async function renderMaterials(root) {
   const left = h("div", { id: "mat-left" });
@@ -1058,8 +1257,9 @@ function renderMatLeft(left = $("#mat-left")) {
   if (!left) return;
   const ov = S.ov;
   // --- your files
-  const kinds = Object.keys(KIND_INFO).map((kind) => {
-    const info = KIND_INFO[kind];
+  const KI = kindInfo();
+  const kinds = Object.keys(KI).map((kind) => {
+    const info = KI[kind];
     const files = ov.inputs[kind].files;
     const typed = h("input", { type: "text", placeholder: "paste a file path, press Enter", spellcheck: "false", hidden: S.state.can_pick });
     const add = async (paths) => {
@@ -1081,7 +1281,7 @@ function renderMatLeft(left = $("#mat-left")) {
         h("button", {
           class: "icon-btn", type: "button", title: "Remove", "aria-label": `Remove ${f.name}`,
           onclick: async () => {
-            if (!(await confirmBox("Remove this file?", `${f.name} is moved to the homework's .autograder/removed_inputs folder (not deleted). The materials already made from it stay as they are.`, "Remove"))) return;
+            if (!(await confirmBox("Remove this file?", `${f.name} is moved to the ${kindWord()}'s .autograder/removed_inputs folder (not deleted). The materials already made from it stay as they are.`, "Remove"))) return;
             try {
               await DEL(P(`/inputs/${kind}/${encodeURIComponent(f.name)}`));
               await refreshOverview();
@@ -1109,16 +1309,16 @@ function renderMatLeft(left = $("#mat-left")) {
   const pj = lastJob("prepare");
   const regen = new Set();
   const haveProblems = ov.inputs.problems.files.length > 0 || ov.materials.problems.exists;
-  const missing = MATERIALS.filter((m) => !ov.materials[m].exists);
+  const missing = mats().filter((m) => !ov.materials[m].exists);
   const genBtn = h("button", {
     class: "btn primary", type: "button", disabled: !haveProblems || !!runningJob(),
     onclick: (e) => withBusy(e.currentTarget, async () => {
-      if (regen.size && !(await confirmBox("Regenerate?", `This replaces ${[...regen].map((x) => `${x}.md`).join(", ")} (including your edits) with new versions from ${AI()}.`, "Regenerate", "danger"))) return;
+      if (regen.size && !(await confirmBox("Regenerate?", `This replaces ${[...regen].map(matFile).join(", ")} (including your edits) with new versions from ${AI()}.`, "Regenerate", "danger"))) return;
       const r = await POST(P("/prepare"), { regenerate: [...regen] });
       trackJob(r.job);
       renderMatLeft();
     }),
-  }, missing.length ? `Create ${missing.length === 3 ? "materials" : missing.map((m) => `${m}.md`).join(" + ")} with ${AI()}` : "Regenerate selected");
+  }, missing.length ? `Create ${missing.length === mats().length ? "materials" : missing.map(matFile).join(" + ")} with ${AI()}` : "Regenerate selected");
   const updateGen = () => {
     if (!missing.length) genBtn.disabled = !regen.size || !!runningJob();
   };
@@ -1126,12 +1326,14 @@ function renderMatLeft(left = $("#mat-left")) {
   const genCard = h("div", { class: "card" },
     h("div", { class: "card-head" }, h("h2", {}, "Create materials")),
     h("div", { class: "card-body" },
-      h("p", { class: "muted small", style: "margin-top:0" }, `The AI turns your files into three Markdown files (problems, solution, rubric), writing whatever you did not provide. You can read and edit them on the right.`),
-      field("AI model for the materials", quickModelPicker("prepare"), "Runs once per homework, so a stronger model here costs little. The grading model is chosen on the Grade tab."),
-      h("div", { class: "col", style: "gap:5px;margin:8px 0 10px" }, MATERIALS.map((m) => h("div", { class: "row" },
-        ov.materials[m].exists ? chip("ready", "ok") : chip("missing", "warn"), h("span", { class: "mono" }, `${m}.md`), grow(),
+      h("p", { class: "muted small", style: "margin-top:0" }, isExam()
+        ? "The AI turns your files into problems.md, solution.md and rubric.md, writing whatever you did not provide, and reads the problems (and the points it shows) from the exam. It also makes students.csv: the name, UID and section on the first page of each exam (matched to your class list, if you added one). Read and edit them on the right."
+        : "The AI turns your files into three Markdown files (problems, solution, rubric), writing whatever you did not provide. You can read and edit them on the right."),
+      field("AI model for the materials", quickModelPicker("prepare"), `Runs once per ${kindWord()}, so a stronger model here costs little. The grading model is chosen on the Grade tab.`),
+      h("div", { class: "col", style: "gap:5px;margin:8px 0 10px" }, mats().map((m) => h("div", { class: "row" },
+        ov.materials[m].exists ? chip("ready", "ok") : chip("missing", "warn"), h("span", { class: "mono" }, matFile(m)), grow(),
         ov.materials[m].exists ? h("label", { class: "check small muted" }, h("input", { type: "checkbox", onchange: (e) => { if (e.target.checked) regen.add(m); else regen.delete(m); updateGen(); } }), "regenerate") : null))),
-      !haveProblems ? h("div", { class: "notice warn small", style: "margin-bottom:8px" }, "Add the problem statement first.") : null,
+      !haveProblems ? h("div", { class: "notice warn small", style: "margin-bottom:8px" }, isExam() ? "Add the exam first." : "Add the problem statement first.") : null,
       genBtn,
       jobPanel(pj)));
   // --- review (optional unless Settings → Require approval)
@@ -1146,9 +1348,9 @@ function renderMatLeft(left = $("#mat-left")) {
       ap.ok
         ? h("div", { class: "notice ok small" }, `Marked as reviewed by ${ap.record.reviewer} on ${when(ap.record.approved_at)}.`)
         : required
-          ? h("div", { class: "notice warn small" }, h("b", {}, "Grading is locked "), "until you approve the three files (you turned this on in Settings).",
+          ? h("div", { class: "notice warn small" }, h("b", {}, "Grading is locked "), `until you approve the ${filesWord()} (you turned this on in Settings).`,
             ap.reasons.length ? h("ul", {}, ap.reasons.map((r) => h("li", {}, cleanMsg(r)))) : null)
-          : h("div", { class: "notice small" }, chk.errors.length ? "Once the three files exist, grading can start. " : h("span", {}, h("b", {}, "Ready to grade. "), "Reviewing is optional: "),
+          : h("div", { class: "notice small" }, chk.errors.length ? `Once the ${filesWord()} exist, grading can start. ` : h("span", {}, h("b", {}, "Ready to grade. "), "Reviewing is optional: "),
             "read and edit the files on the right whenever you like. Marking them as reviewed only records who checked them."),
       chk.errors.length ? h("div", { class: "notice bad small" }, h("b", {}, "Needed before grading:"), h("ul", {}, chk.errors.map((r) => h("li", {}, cleanMsg(r))))) : null,
       chk.warnings.length ? h("div", { class: "notice small" }, h("b", {}, "Check:"), h("ul", {}, chk.warnings.map((r) => h("li", {}, r)))) : null,
@@ -1156,7 +1358,7 @@ function renderMatLeft(left = $("#mat-left")) {
         h("button", {
           class: `btn ${required ? "ok" : ""}`, type: "button", style: "align-self:flex-end", disabled: chk.errors.length > 0,
           onclick: (e) => withBusy(e.currentTarget, async () => {
-            if (editorDirty()) throw new Error(`Save ${S.editor.name}.md first.`);
+            if (editorDirty()) throw new Error(`Save ${matFile(S.editor.name)} first.`);
             await POST(P("/approve"), { reviewer: reviewer.value });
             await refreshOverview();
             await refreshState();
@@ -1167,10 +1369,31 @@ function renderMatLeft(left = $("#mat-left")) {
       h("p", { class: "faint small", style: "margin:0" }, required
         ? "Changing any of the files later locks grading again until you re-approve."
         : "To lock grading until the files are approved, turn on “Require approval before grading” in Settings.")));
-  left.replaceChildren(
+  left.replaceChildren(...kids(
+    isExam() ? answersCard() : null,
     h("div", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "Your files")), h("div", { class: "card-body" }, kinds)),
-    pointsCard(), genCard, apCard);
+    genCard, pointsCard(), apCard));
   left.style.cssText = "display:flex;flex-direction:column;gap:16px";
+}
+/** Exam: where the students' answers are, and how many exams were found there. */
+function answersCard() {
+  const x = S.ov.exam || {};
+  const ok = x.exists && !x.error && x.exams;
+  const what = x.is_file
+    ? (x.pages_per_exam ? `one PDF split every ${plural(x.pages_per_exam, "page")}` : "one PDF (a single exam: set Pages per exam in Settings if it holds every student's exam)")
+    : x.from_gradescope ? "a Gradescope submissions export" : "a folder of PDFs";
+  return h("div", { class: "card" },
+    h("div", { class: "card-head" }, h("h2", {}, "Students' answers"), grow(),
+      ok ? chip(plural(x.exams, "exam"), "ok") : chip(x.answers ? "problem" : "needed", "bad")),
+    h("div", { class: "card-body stack" },
+      x.answers ? h("div", { class: "path-box" }, x.answers) : h("div", { class: "notice bad small" }, "Set where the students' answers are in Settings."),
+      x.error ? h("div", { class: "notice bad small" }, cleanMsg(x.error))
+        : x.exists ? h("div", { class: "small muted" }, `${what[0].toUpperCase()}${what.slice(1)}.`,
+          x.class_size != null ? ` Class list: ${plural(x.class_size, "student")}.` : " No class list: names are read from the exams.",
+          x.listed ? ` students.csv lists ${plural(x.listed, "exam")}.` : "") : null,
+      h("div", { class: "row" },
+        x.exists ? h("button", { class: "btn small", type: "button", onclick: () => reveal("answers") }, "Show in Finder") : null,
+        h("a", { href: `#/p/${S.pid}/settings`, class: "small" }, "Change in Settings"))));
 }
 // ------------------------------------------------------------------------------- points
 /** After the points changed: tell what was rescaled, and reload what shows the old numbers. */
@@ -1186,35 +1409,52 @@ function gradescopePointsNotice(pv, extra = "") {
   return h("div", { class: "notice warn small" }, h("b", {}, "Gradescope's points differ: "), `${pv.mismatch_text}. `,
     "Before uploading, set the same values in Gradescope (the assignment's Edit Outline page); AutoGrader can't change them there. Until then those questions are not uploaded.", extra);
 }
+/** Problems that have no points yet: says what that means, with a link to where they are set. */
+function unsetPointsNotice(pv) {
+  if (!pv || !pv.unset.length) return null;
+  return h("div", { class: "notice warn small" }, h("b", {}, "Points not set: "),
+    `${pv.unset.map((id) => `Q${id}`).join(", ")} ${pv.unset.length === 1 ? "has" : "have"} no points yet and ${pv.unset.length === 1 ? "counts" : "each count"} ${ptsWord(unsetValue(pv))} for now. `,
+    h("a", { href: `#/p/${S.pid}/materials` }, "Set them on the Materials tab →"));
+}
+const unsetValue = (pv) => (pv.questions.find((q) => q.from === "default") || { points: pv.default }).points;
 function pointsCard() {
   const pv = S.ov.points;
+  const unset = new Set(pv.unset);
+  const haveRubric = S.ov.materials.rubric.exists;
   const head = h("div", { class: "card-head" }, h("h2", {}, "Problems and points"), grow(),
-    pv.questions.length ? chip(`total ${pts(pv.total)} pts`) : null);
-  if (!pv.questions.length) {
-    return h("div", { class: "card" }, head, h("div", { class: "card-body" },
-      h("div", { class: "notice small" }, "No problems are listed yet. They come from the Gradescope grades CSV; you can also add them in ",
-        h("a", { href: `#/p/${S.pid}/settings` }, "Settings → Questions"), ".")));
+    unset.size ? chip(haveRubric ? "points needed" : "after the materials", haveRubric ? "warn" : "") : pv.questions.length ? chip(`total ${pts(pv.total)} pts`) : null);
+  if (!pv.questions.length || (!haveRubric && unset.size === pv.questions.length)) {
+    return h("div", { class: "card", id: "points-card" }, head, h("div", { class: "card-body" },
+      h("div", { class: "notice small" }, !pv.questions.length && !isExam()
+        ? ["No problems are listed yet. They come from the Gradescope grades CSV; you can also add them in ", h("a", { href: `#/p/${S.pid}/settings` }, "Settings → Questions"), "."]
+        : ["Once the solution and rubric are ready, give each problem its points here. Points that your ", isExam() ? "exam, " : "problem statement, ",
+          "solution or rubric already state are filled in for you. With ⚡ One-Click Grading, the AI chooses the rest."])));
   }
-  const vals = Object.fromEntries(pv.questions.map((q) => [q.id, String(q.points)]));
+  const gsCol = !isExam();
+  const vals = Object.fromEntries(pv.questions.map((q) => [q.id, unset.has(q.id) ? "" : String(q.points)]));
   const inputs = {};
   const totalEl = h("span", { class: "small muted" });
   const saveBtn = h("button", { class: "btn small primary", type: "button" }, "Save points");
-  const valid = () => pv.questions.every((q) => Number(vals[q.id]) > 0);
-  const changed = () => pv.questions.filter((q) => Number(vals[q.id]) !== q.points);
+  // a problem without points may stay empty; the others need a number
+  const blank = (q) => vals[q.id].trim() === "" && unset.has(q.id);
+  const valid = () => pv.questions.every((q) => blank(q) || Number(vals[q.id]) > 0);
+  const filled = () => pv.questions.filter((q) => !blank(q));
+  const changed = () => filled().filter((q) => unset.has(q.id) || Number(vals[q.id]) !== q.points);
   const update = () => {
-    const sum = pv.questions.reduce((a, q) => a + (Number(vals[q.id]) || 0), 0);
-    totalEl.textContent = valid() ? `Total ${pts(sum)} pts` : "Every problem needs more than 0 points.";
+    const left = pv.questions.filter(blank).length;
+    const sum = filled().reduce((a, q) => a + (Number(vals[q.id]) || 0), 0);
+    totalEl.textContent = !valid() ? "Points must be more than 0." : `Total ${pts(sum)} pts${left ? ` · ${left} not set` : ""}`;
     saveBtn.disabled = !valid() || !changed().length || !!runningJob();
   };
   const rows = pv.questions.map((q) => {
     inputs[q.id] = h("input", {
-      type: "number", min: "0", step: "any", value: vals[q.id], style: "width:90px", "aria-label": `Points for Q${q.id}`,
+      type: "number", min: "0", step: "any", value: vals[q.id], placeholder: "not set", style: "width:80px", "aria-label": `Points for Q${q.id}`,
       oninput: (e) => { vals[q.id] = e.target.value; update(); },
     });
-    const gsDiff = q.gradescope != null && Math.abs(q.gradescope - q.points) > 1e-9;
-    return h("tr", {}, h("td", { class: "mono", style: "width:56px" }, `Q${q.id}`), h("td", {}, q.title),
-      h("td", { style: "width:110px" }, inputs[q.id]),
-      h("td", { class: `small ${gsDiff ? "" : "faint"}`, style: `width:90px;${gsDiff ? "color:var(--warn)" : ""}` }, q.gradescope == null ? "–" : `${pts(q.gradescope)}`));
+    const gsDiff = q.gradescope != null && !unset.has(q.id) && Math.abs(q.gradescope - q.points) > 1e-9;
+    return h("tr", {}, h("td", {}, h("span", { class: "mono" }, `Q${q.id}`), q.title && q.title !== q.id ? ` ${q.title}` : null, q.source ? h("div", { class: unset.has(q.id) ? "small warn-text" : "faint small" }, q.source) : null),
+      h("td", { style: "width:96px" }, inputs[q.id]),
+      gsCol ? h("td", { class: `small ${gsDiff ? "" : "faint"}`, style: `width:84px;${gsDiff ? "color:var(--warn)" : ""}` }, q.gradescope == null ? "–" : `${pts(q.gradescope)}`) : null);
   });
   const allInput = h("input", { type: "number", min: "0", step: "any", placeholder: String(pv.default), style: "width:80px", "aria-label": "Points for every problem" });
   const setAll = () => {
@@ -1224,25 +1464,25 @@ function pointsCard() {
   };
   saveBtn.onclick = (e) => withBusy(e.currentTarget, async () => {
     if (editorDirty() && S.editor.name === "rubric") throw new Error("Save rubric.md first: the points change rescales it.");
-    const body = Object.fromEntries(pv.questions.map((q) => [q.id, Number(vals[q.id])]));
+    const body = Object.fromEntries(filled().map((q) => [q.id, Number(vals[q.id])]));
     const r = await POST(P("/points"), { points: body });
+    if (!r.lines.length) toast("Points saved.", "ok", 2500);
     afterPointsChange(r);
     await refreshOverview();
     renderMatLeft();
     if (S.editor.text == null) await renderEditor();
   });
   update();
-  const allSame = pv.questions.every((q) => q.points === pv.questions[0].points);
-  return h("div", { class: "card" }, head, h("div", { class: "card-body stack" },
-    pv.gradescope_unset && allSame && pv.questions[0].points === 1 && pv.default !== 1
-      ? h("div", { class: "notice warn small" }, "Gradescope set no point values for this assignment (it lists every question at 1 pt), so each problem is worth only 1 pt here. ",
-        h("button", { class: "btn small", type: "button", onclick: () => { allInput.value = String(pv.default); setAll(); } }, `Use ${pts(pv.default)} pts each`),
-        " then Save points.")
+  const onePtEach = pv.gradescope_unset && !unset.size && pv.questions.every((q) => q.points === 1);
+  return h("div", { class: "card", id: "points-card" }, head, h("div", { class: "card-body stack" },
+    unset.size
+      ? h("div", { class: "notice warn small" }, h("b", {}, "Give each problem its points. "),
+        `${gsCol && pv.gradescope_unset ? "Gradescope set none (it lists every question at 1 pt). " : ""}Until you do, a problem without points counts ${ptsWord(unsetValue(pv))}. ⚡ One-Click Grading has the AI choose the missing ones.`)
       : pv.gradescope_unset
-        ? h("div", { class: "notice small" }, "Gradescope set no point values for this assignment (it lists every question at 1 pt), so ",
-          allSame ? `each problem is worth ${ptsWord(pv.questions[0].points)} here` : "AutoGrader uses the points below", ". Change any of them.")
+        ? h("div", { class: `notice small${onePtEach ? " warn" : ""}` }, "Gradescope set no point values for this assignment (it lists every question at 1 pt), so AutoGrader uses the points below",
+          onePtEach ? ": only 1 pt for each problem." : ".")
         : null,
-    h("table", { class: "tbl" }, h("thead", {}, h("tr", {}, h("th", {}, "Problem"), h("th", {}, "Title"), h("th", {}, "Points"), h("th", { title: "From the Gradescope grades CSV" }, "Gradescope"))), h("tbody", {}, rows)),
+    h("table", { class: "tbl" }, h("thead", {}, h("tr", {}, h("th", {}, "Problem"), h("th", {}, "Points"), gsCol ? h("th", { title: "From the Gradescope grades CSV" }, "Gradescope") : null)), h("tbody", {}, rows)),
     h("div", { class: "row" }, h("span", { class: "small muted" }, "Set every problem to"), allInput,
       h("button", { class: "btn small", type: "button", onclick: setAll }, "Set all"), grow(), totalEl, saveBtn),
     h("p", { class: "faint small", style: "margin:0" }, ov_hasRubricOrGrades()
@@ -1256,6 +1496,11 @@ function pointsSummary(pv) {
   const qs = pv.questions;
   if (qs.every((q) => q.points === qs[0].points)) return `${pts(qs[0].points)} pts each, ${pts(pv.total)} total`;
   return `${qs.map((q) => `Q${q.id} ${pts(q.points)}`).join(", ")} (${pts(pv.total)} total)`;
+}
+/** One-Click, when some (or all) problems have no points yet: who decides them. */
+function pointsPlan(pv) {
+  const set = pv.questions.filter((q) => !pv.unset.includes(q.id));
+  return `${set.length ? `${set.map((q) => `Q${q.id} ${pts(q.points)}`).join(", ")}. For ${pv.unset.map((id) => `Q${id}`).join(", ")}, they` : "they"} come from your rubric, solution or ${isExam() ? "exam" : "problem statement"} when it states them; otherwise the AI chooses them by the length and difficulty of the problem. You can change them afterwards without regrading.`;
 }
 const ov_hasRubricOrGrades = () => !!(S.ov && (S.ov.materials.rubric.exists || S.ov.grades.graded));
 
@@ -1282,30 +1527,36 @@ async function loadMaterial(name) {
 }
 async function saveMaterial() {
   const E = S.editor;
-  await PUT(P(`/material/${E.name}`), { text: E.text });
+  const r = await PUT(P(`/material/${E.name}`), { text: E.text });
   E.saved = E.text;
   E.exists = true;
+  if (E.name === "students") { S.roster = null; S.sel = null; S.grades = null; }
   await refreshOverview();
   renderMatLeft();
   updateEditorStatus();
   refreshState().catch(() => {});
-  toast(`Saved ${E.name}.md.`, "ok", 2500);
+  toast(`Saved ${matFile(E.name)}.${r.points ? ` Points set: ${r.points}.` : ""}`, "ok", r.points ? 6000 : 2500);
 }
 async function renderEditor(root = $("#mat-editor")) {
   const E = S.editor;
+  if (!mats().includes(E.name)) Object.assign(E, { name: "problems", text: null });
   if (E.pid !== S.pid || E.text == null) await loadMaterial(E.name);
-  const ta = h("textarea", { spellcheck: "false", placeholder: E.exists ? "" : `materials/${E.name}.md does not exist yet. Create it with ${AI()} (left), or write it here and save.` });
+  const ta = h("textarea", { spellcheck: "false", placeholder: E.exists ? "" : E.name === "students"
+    ? `materials/students.csv does not exist yet. ${AI()} makes it with the other materials (left), reading each student's name from their exam.`
+    : `materials/${E.name}.md does not exist yet. Create it with ${AI()} (left), or write it here and save.` });
   ta.value = E.text;
   const preview = h("div", { class: "preview" });
   const bodyEl = h("div", { class: `editor-body ${E.mode}` }, ta, preview);
   const status = h("span", { class: "small muted", id: "ed-status" });
   const rstatus = h("span", { class: "rubric-status", id: "ed-rubric" });
   const drawPreview = () => {
+    if (E.name === "students") { preview.replaceChildren(studentsPreview(E.text)); return; }
     const html = renderMarkdown(E.text);
     if (html == null) preview.replaceChildren(h("div", { class: "notice small" }, "Preview needs an internet connection (it loads the Markdown and LaTeX renderer)."), h("div", { class: "plain" }, E.text));
     else preview.innerHTML = html;
   };
   const validate = async () => {
+    if (E.name === "students") { rstatus.replaceChildren(studentsStatus(E.text)); return; }
     if (E.name !== "rubric") return;
     try {
       const r = await POST(P("/rubric/validate"), { text: E.text });
@@ -1338,22 +1589,24 @@ async function renderEditor(root = $("#mat-editor")) {
         $$("button", e.currentTarget.parentNode).forEach((b) => b.classList.toggle("on", b === e.currentTarget));
       },
     }, m[0].toUpperCase() + m.slice(1))));
-  const tabs = h("div", { class: "editor-tabs" }, MATERIALS.map((m) =>
+  const tabs = h("div", { class: "editor-tabs" }, mats().map((m) =>
     h("button", {
       type: "button", class: `tab${E.name === m ? " active" : ""}`,
       onclick: async () => {
         if (m === E.name) return;
-        if (editorDirty() && !window.confirm(`Discard unsaved changes in ${E.name}.md?`)) return;
+        if (editorDirty() && !window.confirm(`Discard unsaved changes in ${matFile(E.name)}?`)) return;
         try {
           await loadMaterial(m);
           await renderEditor(root);
         } catch (e) { fail(e); }
       },
-    }, `${m}.md`, !S.ov.materials[m].exists ? h("span", { class: "dot missing", title: "missing" }) : null)));
+    }, matFile(m), !S.ov.materials[m].exists ? h("span", { class: "dot missing", title: "missing" }) : null)));
   const help = E.name === "rubric" ? h("details", { class: "help", style: "padding:8px 12px;border-top:1px solid var(--border)" },
     h("summary", {}, "Rubric format"),
     h("pre", {}, "## Q5: Coherent states [20 pts, negative scoring]\n\n- [5.1] -0 pts: Correct\n- [5.2] -3 pts: (f) incorrect\n- [5.3] -2 pts: (b) sign error in the commutator\n\nAny other text under a question is guidance for the grader:\ncommon mistakes, accepted alternative methods, partial credit."),
-    h("div", { class: "muted" }, "Negative scoring: weights are deductions from full marks (Gradescope's default). Positive scoring: “+3 pts” items add up to the question's points. Item ids must be unique.")) : null;
+    h("div", { class: "muted" }, "Negative scoring: weights are deductions from full marks (Gradescope's default). Positive scoring: “+3 pts” items add up to the question's points. Item ids must be unique.")) : E.name === "students" ? h("details", { class: "help", style: "padding:8px 12px;border-top:1px solid var(--border)" },
+    h("summary", {}, "About students.csv"),
+    h("div", { class: "muted" }, "One row per exam. Exam is the exam's id (keep it as it is). Name, UID and Section are what goes into exam_scores.csv: fix them here if the AI misread a name, then Save. Source says where a row came from, and Note what to check (hard to read, not on the class list, the same student twice). Your edits are kept when the materials are made again; only exams that could not be read are tried again. Names and UIDs stay on this computer: the AI only sees the exam pages.")) : null;
   root.replaceChildren(h("div", { class: "card editor-card" },
     tabs,
     h("div", { class: "editor-bar" }, modeSeg, rstatus, grow(), status,
@@ -1378,6 +1631,51 @@ function updateEditorStatus() {
   st.style.color = dirty ? "var(--warn)" : "";
   const b = $("#ed-save");
   if (b && !b.classList.contains("busy")) b.disabled = !dirty;
+}
+
+/** Rows of a CSV text (quotes and "" escapes handled), blank lines dropped. */
+function parseCsv(text) {
+  const rows = [];
+  let row = [], cell = "", quoted = false;
+  const src = String(text || "");
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (quoted) {
+      if (c === '"' && src[i + 1] === '"') { cell += '"'; i++; } else if (c === '"') quoted = false; else cell += c;
+    } else if (c === '"') quoted = true;
+    else if (c === ",") { row.push(cell); cell = ""; }
+    else if (c === "\n" || c === "\r") {
+      if (c === "\r" && src[i + 1] === "\n") i++;
+      row.push(cell); rows.push(row); row = []; cell = "";
+    } else cell += c;
+  }
+  if (cell !== "" || row.length) { row.push(cell); rows.push(row); }
+  return rows.filter((r) => r.some((x) => x.trim() !== ""));
+}
+/** students.csv as objects keyed by its header. */
+function studentRows(text) {
+  const [head, ...rows] = parseCsv(text);
+  if (!head) return [];
+  return rows.map((r) => Object.fromEntries(head.map((k, i) => [k.trim(), (r[i] || "").trim()])));
+}
+function studentsStatus(text) {
+  const rows = studentRows(text);
+  if (!rows.length) return h("span", { class: "muted small" }, "");
+  const unread = rows.filter((r) => r.Source === "not read").length;
+  const noName = rows.filter((r) => !r.Name && r.Source !== "not read").length;
+  const notes = rows.filter((r) => r.Note).length;
+  return h("span", {}, chip(plural(rows.length, "exam"), unread || noName ? "warn" : "ok"),
+    [unread ? ` ${unread} not read (tried again next time)` : "", noName ? ` · ${noName} without a name` : "", notes ? ` · ${plural(notes, "note")} to check` : ""].join("").replace(/^ · /, " "));
+}
+function studentsPreview(text) {
+  const [head, ...rows] = parseCsv(text);
+  if (!head) return h("div", { class: "muted small", style: "padding:12px" }, "Empty.");
+  const noteCol = head.findIndex((k) => k.trim() === "Note");
+  const nameCol = head.findIndex((k) => k.trim() === "Name");
+  return h("table", { class: "tbl csv-table" },
+    h("thead", {}, h("tr", {}, head.map((k) => h("th", {}, k)))),
+    h("tbody", {}, rows.map((r) => h("tr", { class: (noteCol >= 0 && (r[noteCol] || "").trim()) || (nameCol >= 0 && !(r[nameCol] || "").trim()) ? "check-row" : "" },
+      head.map((_, i) => h("td", {}, r[i] || ""))))));
 }
 
 /** Markdown + LaTeX → sanitized HTML, or null when the renderers did not load (offline). */
@@ -1445,7 +1743,9 @@ async function renderGrade(root) {
     try {
       S.roster = await GET(P("/roster"));
     } catch (e) {
-      root.append(errorBox(e), h("p", {}, h("a", { href: `#/p/${S.pid}/settings` }, "Check the Gradescope export paths in Settings →")));
+      root.append(errorBox(e), h("p", {}, isExam()
+        ? h("a", { href: `#/p/${S.pid}/materials` }, "Check the students' answers on the Materials tab →")
+        : h("a", { href: `#/p/${S.pid}/settings` }, "Check the Gradescope export paths in Settings →")));
       return;
     }
   }
@@ -1459,10 +1759,11 @@ async function renderGrade(root) {
   const tbody = h("tbody", {});
   const countEl = h("span", { class: "muted small" });
   const headBox = h("input", { type: "checkbox", title: "Select all / none" });
-  const search = h("input", { type: "text", placeholder: "Filter by name or email", value: sel.search, style: "max-width:260px" });
+  const exam = isExam();
+  const search = h("input", { type: "text", placeholder: exam ? "Filter by name or UID" : "Filter by name or email", value: sel.search, style: "max-width:260px" });
   const drawRows = () => {
     const q = sel.search.toLowerCase();
-    const rows = R.submissions.filter((s) => !q || s.name.toLowerCase().includes(q) || s.emails.join(" ").toLowerCase().includes(q) || s.id.includes(q));
+    const rows = R.submissions.filter((s) => !q || s.name.toLowerCase().includes(q) || s.emails.join(" ").toLowerCase().includes(q) || (s.uids || []).join(" ").includes(q) || s.id.toLowerCase().includes(q));
     tbody.replaceChildren(...rows.map((s) => {
       const on = inSection(s);
       const nQ = R.questions.length;
@@ -1471,9 +1772,11 @@ async function renderGrade(root) {
           type: "checkbox", checked: isChosen(s), disabled: !on || !s.pdf,
           onchange: (e) => { if (e.target.checked) sel.excluded.delete(s.id); else sel.excluded.add(s.id); S.estimate = null; drawCount(); },
         })),
-        h("td", {}, h("div", { style: "font-weight:600" }, s.name), h("div", { class: "faint small" }, s.emails.join(", "))),
+        h("td", {}, h("div", { style: "font-weight:600" }, s.name), h("div", { class: "faint small" }, exam
+          ? [(s.uids || []).length ? `UID ${s.uids.join(", ")}` : "", s.source].filter(Boolean).join(" · ")
+          : s.emails.join(", "))),
         h("td", {}, s.sections.join(", ") || h("span", { class: "faint" }, "none")),
-        h("td", { class: "num" }, s.late_hours > 0 ? h("span", { title: "hours late" }, `${s.late_hours.toFixed(1)} h`) : ""),
+        exam ? null : h("td", { class: "num" }, s.late_hours > 0 ? h("span", { title: "hours late" }, `${s.late_hours.toFixed(1)} h`) : ""),
         h("td", {}, s.graded.length ? chip(`${s.graded.length}/${nQ} graded`, s.graded.length === nQ ? "ok" : "accent") : chip("not graded")),
         h("td", {}, s.pending ? chip(`${s.pending} to review`, "warn") : ""),
         h("td", {}, s.pdf ? "" : chip("no PDF", "bad")));
@@ -1483,7 +1786,7 @@ async function renderGrade(root) {
   const drawCount = () => {
     const chosen = R.submissions.filter(isChosen).length;
     const inSec = R.submissions.filter((s) => inSection(s) && s.pdf).length;
-    countEl.textContent = `${chosen} of ${R.submissions.length} submissions selected`;
+    countEl.textContent = `${chosen} of ${plural(R.submissions.length, subWord())} selected`;
     headBox.checked = chosen > 0 && chosen === inSec;
     headBox.indeterminate = chosen > 0 && chosen < inSec;
     updateRunButtons();
@@ -1508,15 +1811,21 @@ async function renderGrade(root) {
       k === "(none)" ? "No section" : `Section ${k}`, h("span", { class: "cnt" }, n));
     return c;
   }));
+  const harshCard = h("div", { class: "card", id: "harshness-card" },
+    h("div", { class: "card-head" }, h("h2", {}, "Grading harshness")),
+    h("div", { class: "card-body stack" },
+      quickHarshnessPicker(),
+      otherHarshnessNote("To regrade, tick “Regrade questions that already have a grade” below.")));
   const studentsCard = h("div", { class: "card" },
     h("div", { class: "card-head" }, h("h2", {}, "1 · Students"), grow(), countEl),
     h("div", { class: "card-body stack" },
       h("div", { class: "row" }, h("b", { class: "small" }, "Sections"), secChips),
       h("div", { class: "row" }, search, grow(), h("span", { class: "faint small" }, "Untick a student to skip them.")),
       h("div", { class: "tbl-wrap" }, h("table", { class: "tbl" },
-        h("thead", {}, h("tr", {}, h("th", { style: "width:30px" }, headBox), h("th", {}, "Student"), h("th", {}, "Section"), h("th", { class: "num" }, "Late"), h("th", {}, "Status"), h("th", {}, ""), h("th", {}, ""))),
+        h("thead", {}, h("tr", {}, h("th", { style: "width:30px" }, headBox), h("th", {}, "Student"), h("th", {}, "Section"), exam ? null : h("th", { class: "num" }, "Late"), h("th", {}, "Status"), h("th", {}, ""), h("th", {}, ""))),
         tbody)),
-      R.missing.length ? h("div", { class: "faint small" }, `No submission: ${R.missing.map((m) => m.name).join(", ")}`) : null));
+      exam && R.submissions.some((s) => !(s.uids || []).length && /^exam /.test(s.name)) ? h("div", { class: "faint small" }, "Exams without a name are listed by their file. Names come from students.csv (Materials tab), which the AI makes with the materials.") : null,
+      R.missing.length ? h("div", { class: "faint small" }, `${exam ? "No exam (on the class list)" : "No submission"}: ${R.missing.map((m) => m.name).join(", ")}`) : null));
 
   // ---- questions
   const qCard = h("div", { class: "card" },
@@ -1556,7 +1865,7 @@ async function renderGrade(root) {
       const { body, count } = selectionBody();
       const est = S.estimate && S.estimate.estimate;
       const msg = h("div", {},
-        h("p", {}, `${modelName(ov.config.grading.model)} grades ${S.estimate ? plural(S.estimate.jobs, "question") : "the selected questions"} for ${plural(count, "submission")}.`),
+        h("p", {}, `${modelName(ov.config.grading.model)} grades ${S.estimate ? plural(S.estimate.jobs, "question") : "the selected questions"} for ${plural(count, subWord())}. Harshness: ${harshnessName(ov.config.grading.harshness)}.`),
         est && est.estimated_cost_usd != null ? h("p", {}, "Estimated API cost: ", h("b", {}, `about ${money(est.estimated_cost_usd)}`), h("span", { class: "muted" }, " (a rough guess; the real cost appears on the Review tab).")) : null,
         h("p", { class: "muted small" }, "Grades are saved as they arrive; you can stop at any time and continue later."));
       if (!(await confirmBox("Start grading?", msg, "Start grading"))) return;
@@ -1578,7 +1887,7 @@ async function renderGrade(root) {
         : h("div", { class: "row", style: "align-items:flex-start;gap:24px" },
           h("div", {}, h("div", { class: "muted small" }, "Estimated cost"), h("div", { class: "big-cost" }, est.estimated_cost_usd != null ? `≈ ${money(est.estimated_cost_usd)}` : "unknown")),
           h("div", { class: "estimate" },
-            h("span", { class: "k" }, "Question grades"), h("span", {}, `${E.jobs} (${plural(E.submissions, "submission")})`),
+            h("span", { class: "k" }, "Question grades"), h("span", {}, `${E.jobs} (${plural(E.submissions, subWord())})`),
             h("span", { class: "k" }, "Input (page images)"), h("span", {}, `${num(est.image_tokens)} tokens · ${money(est.input_cost_usd)}`),
             h("span", { class: "k" }, "Output (thinking + answer)"), h("span", {}, `~${num(est.output_tokens_guess)} tokens · ${money(est.output_cost_usd)}`),
             h("span", { class: "k" }, "Model"), h("span", {}, `${modelName(E.model)}${modelName(E.model) !== E.model ? ` (${E.model})` : ""}, ${ov.config.grading.effort} effort`))),
@@ -1597,7 +1906,7 @@ async function renderGrade(root) {
     h("div", { class: "card-body" },
       h("div", { class: "row", style: "margin-bottom:10px;align-items:flex-end" },
         h("div", { class: "grow" }, field("AI model", quickModelPicker("grade"), `Effort: ${ov.config.grading.effort} (Settings tab). ${TIER_HINT}`))),
-      !keyFor().set ? h("div", { class: "notice warn small", style: "margin-bottom:10px" }, `This homework uses ${provInfo().label}. Add its API key in `,
+      !keyFor().set ? h("div", { class: "notice warn small", style: "margin-bottom:10px" }, `This ${kindWord()} uses ${provInfo().label}. Add its API key in `,
         h("a", { href: "#", onclick: (e) => { e.preventDefault(); settingsModal(); } }, "Settings"), " to grade (or pick another provider on the Settings tab).") : null,
       h("div", { class: "row" }, estBtn, startBtn, grow(),
         ov.grades.graded ? h("a", { href: `#/p/${S.pid}/review` }, "Review grades →") : null),
@@ -1607,7 +1916,7 @@ async function renderGrade(root) {
     locked ? h("div", { class: "notice warn", style: "margin-bottom:16px" },
       h("b", {}, ov.check.errors.length ? "Grading needs the materials first. " : "Grading is locked until the materials are approved (Settings → Require approval). "),
       h("a", { href: `#/p/${S.pid}/materials` }, "Go to Materials →")) : null,
-    studentsCard, qCard, runCard));
+    unsetPointsNotice(ov.points), harshCard, studentsCard, qCard, runCard));
   drawRows();
   drawEstimate();
   drawJob();
@@ -1639,7 +1948,7 @@ function rowMatches(r, f) {
 function visibleRows() {
   const G = S.grades;
   const q = S.review.search.toLowerCase();
-  return G.rows.filter((r) => rowMatches(r, S.review.filter) && (!q || r.name.toLowerCase().includes(q) || r.emails.join(" ").toLowerCase().includes(q)));
+  return G.rows.filter((r) => rowMatches(r, S.review.filter) && (!q || r.name.toLowerCase().includes(q) || r.emails.join(" ").toLowerCase().includes(q) || (r.uids || []).join(" ").includes(q)));
 }
 function drawReview(host) {
   const G = S.grades;
@@ -1656,7 +1965,7 @@ function drawReview(host) {
   const hasGs = rows.some((r) => Object.values(r.cells).some((c) => c.gs != null));
   const running = runningJob();
   const stats = h("div", { class: "stats" },
-    h("div", { class: "stat" }, h("div", { class: "v" }, `${rows.length}`), h("div", { class: "l" }, `submissions graded${G.ungraded.length ? ` · ${G.ungraded.length} not yet` : ""}`)),
+    h("div", { class: "stat" }, h("div", { class: "v" }, `${rows.length}`), h("div", { class: "l" }, `${subWord()}s graded${G.ungraded.length ? ` · ${G.ungraded.length} not yet` : ""}`)),
     h("div", { class: `stat ${n.pending ? "warn" : "ok"}` }, h("div", { class: "v" }, n.pending), h("div", { class: "l" }, "grades to review")),
     h("div", { class: "stat ovr" }, h("div", { class: "v" }, n.override), h("div", { class: "l" }, "changed by you")),
     n.errors ? h("div", { class: "stat bad" }, h("div", { class: "v" }, n.errors), h("div", { class: "l" }, "failed (regrade them)")) : null,
@@ -1687,7 +1996,7 @@ function drawReview(host) {
         toast(`Wrote ${r.html.split("/").pop()} and ${r.csv.split("/").pop()} in results/.`, "ok");
       }),
     }, "Open report"),
-    h("button", {
+    isExam() ? h("a", { class: "btn small", href: `#/p/${S.pid}/scores` }, "Score sheet →") : h("button", {
       class: "btn small", type: "button",
       onclick: (e) => withBusy(e.currentTarget, async () => { await POST(P("/report"), {}); await reveal("csv"); }),
     }, "Export CSV"));
@@ -1718,7 +2027,7 @@ function drawGrid(gridHost) {
       hasGs ? h("th", {}, "On Gradescope") : null)),
     h("tbody", {}, rows.map((r) => h("tr", {},
       h("td", { class: "name" }, h("div", { class: "n", title: r.name }, r.name),
-        h("div", { class: "m" }, [r.sections.join(","), r.late_hours > 0 ? `${r.late_hours.toFixed(1)} h late` : ""].filter(Boolean).join(" · "))),
+        h("div", { class: "m" }, [r.sections.join(","), isExam() ? (r.uids || []).join(",") : "", r.late_hours > 0 ? `${r.late_hours.toFixed(1)} h late` : ""].filter(Boolean).join(" · "))),
       G.questions.map((q) => {
         const c = r.cells[q.id];
         if (!c) return h("td", {}, h("div", { class: "cell none" }, "–"));
@@ -1962,6 +2271,7 @@ function drawDetail(drawer, d) {
       h("span", { class: "k" }, "Answer found"), h("span", {}, raw.answer_found === false ? "no" : "yes"),
       h("span", { class: "k" }, "Pages sent"), h("span", {}, `${(raw.pages_used || []).join(", ") || "–"} (${raw.page_scope || ""})`),
       h("span", { class: "k" }, "Model"), h("span", {}, raw.model || "–"),
+      raw.harshness ? [h("span", { class: "k" }, "Harshness"), h("span", {}, harshnessName(raw.harshness))] : null,
       h("span", { class: "k" }, "Graded"), h("span", {}, when(raw.graded_at))) : null,
     q.notes ? h("details", { class: "help", style: "margin-top:14px" }, h("summary", {}, "Rubric notes for this question"), h("pre", {}, q.notes)) : null,
     h("p", { class: "faint small", style: "margin-top:16px" }, h("span", { class: "kbd" }, "j"), " / ", h("span", { class: "kbd" }, "k"), " next / previous student · ",
@@ -1972,7 +2282,8 @@ function drawDetail(drawer, d) {
   drawer.replaceChildren(
     h("div", { class: "drawer-head" },
       h("div", {}, h("h2", {}, `${d.student} — Q${q.id}: ${q.title}`),
-        h("div", { class: "small muted" }, [d.emails.join(", "), d.sections.length ? `section ${d.sections.join(",")}` : "", d.late_hours > 0 ? `${d.late_hours.toFixed(1)} h late` : ""].filter(Boolean).join(" · "))),
+        h("div", { class: "small muted" }, [isExam() ? ((d.uids || []).length ? `UID ${d.uids.join(", ")}` : "") : d.emails.join(", "), d.sections.length ? `section ${d.sections.join(",")}` : "",
+          isExam() && d.source ? `file ${d.source}` : "", d.late_hours > 0 ? `${d.late_hours.toFixed(1)} h late` : ""].filter(Boolean).join(" · "))),
       grow(),
       h("button", { class: "btn small", type: "button", disabled: idx <= 0, onclick: () => step(-1), title: "k" }, "↑ Previous"),
       h("button", { class: "btn small", type: "button", disabled: idx < 0 || idx >= cells.length - 1, onclick: () => step(1), title: "j" }, "Next ↓"),
@@ -2131,6 +2442,7 @@ async function renderUpload(root) {
     h("div", { class: "card-head" }, h("h2", {}, "2 · Upload grades")),
     h("div", { class: "card-body stack" },
       !ov.grades.graded ? h("div", { class: "notice small" }, "No grades yet.") : null,
+      unsetPointsNotice(ov.points),
       gradescopePointsNotice(ov.points, h("span", {}, " ", h("a", { href: `#/p/${S.pid}/materials` }, "Points on the Materials tab →"))),
       ov.grades.pending ? h("div", { class: "notice small" }, `${plural(ov.grades.pending, "grade")} ${ov.grades.pending === 1 ? "is" : "are"} flagged for review. Reviewing is optional: they are uploaded as they are unless you tick “Skip grades flagged for review”. `, h("a", { href: `#/p/${S.pid}/review` }, "Look at them →")) : null,
       S.roster ? h("div", { class: "small" }, h("span", { class: "muted" }, "Selection: "), selSummary, " · ", h("a", { href: `#/p/${S.pid}/grade` }, "change on the Grade tab")) : null,
@@ -2177,6 +2489,65 @@ async function renderUpload(root) {
   root.append(accountCard(), courseCard, rubricCard, uploadCard);
 }
 
+// --------------------------------------------------------------------------------- scores
+/** Exam: the score sheet (results/exam_scores.csv) as it is now, and buttons to save and open it. */
+async function renderScores(root) {
+  const host = h("div", {}, h("div", { class: "empty" }, "Loading the score sheet…"));
+  root.append(host);
+  if (!S.ov.rubric) {
+    host.replaceChildren(h("div", { class: "notice" }, "No rubric yet. ", h("a", { href: `#/p/${S.pid}/materials` }, "Prepare the materials first →")));
+    return;
+  }
+  let D;
+  try {
+    D = await GET(P("/exam-scores"));
+  } catch (e) {
+    host.replaceChildren(errorBox(e));
+    return;
+  }
+  const name = D.csv.split("/").pop();
+  const save = (btn) => withBusy(btn, async () => {
+    await POST(P("/report"), {});
+    toast(`Saved results/${name}.`, "ok");
+    S.ov = await GET(P());
+    renderTabsOnly();
+    await renderMain();
+  });
+  const complete = D.rows.length - D.incomplete.length;
+  const stats = h("div", { class: "stats" },
+    h("div", { class: "stat" }, h("div", { class: "v" }, D.exams), h("div", { class: "l" }, "exams")),
+    h("div", { class: `stat ${complete === D.rows.length && D.rows.length ? "ok" : ""}` }, h("div", { class: "v" }, complete), h("div", { class: "l" }, "fully graded")),
+    h("div", { class: `stat ${D.flagged ? "warn" : ""}` }, h("div", { class: "v" }, D.flagged), h("div", { class: "l" }, "with grades to review")),
+    D.no_exam.length ? h("div", { class: "stat warn" }, h("div", { class: "v" }, D.no_exam.length), h("div", { class: "l" }, "on the class list, no exam")) : null);
+  const status = !D.csv_exists
+    ? h("div", { class: "notice info small" }, h("b", {}, `${name} is not saved yet. `), "Save it to get the spreadsheet (One-Click Grading saves it too).")
+    : D.graded_after_csv
+      ? h("div", { class: "notice warn small" }, h("b", {}, "Grades changed after the score sheet was saved. "), `Save it again so ${name} has them.`)
+      : h("div", { class: "notice ok small" }, `Saved ${when(D.csv_modified)}: results/${name}`);
+  const tbl = D.rows.length ? h("div", { class: "tbl-wrap" }, h("table", { class: "tbl csv-table" },
+    h("thead", {}, h("tr", {}, D.header.map((k, i) => h("th", { class: i >= 3 ? "num" : "" }, k)))),
+    h("tbody", {}, D.rows.map((r) => h("tr", { class: r[r.length - 1] === "" ? "check-row" : "" },
+      r.map((c, i) => h("td", { class: i >= 3 ? "num" : "", style: i === r.length - 1 ? "font-weight:600" : "" }, c))))))) : h("div", { class: "empty" }, "No exams yet.");
+  host.replaceChildren(...kids(
+    stats, unsetPointsNotice(S.ov.points),
+    h("div", { class: "card" },
+      h("div", { class: "card-head" }, h("h2", {}, "Score sheet"), grow(),
+        h("button", { class: "btn small primary", type: "button", disabled: !!runningJob(), onclick: (e) => save(e.currentTarget) }, D.csv_exists ? `Save ${name} again` : `Save ${name}`),
+        D.csv_exists ? h("button", { class: "btn small", type: "button", onclick: () => reveal("open-csv") }, "Open in spreadsheet app") : null,
+        D.csv_exists ? h("button", { class: "btn small", type: "button", onclick: () => reveal("csv") }, "Show in Finder") : null,
+        h("button", {
+          class: "btn small ghost", type: "button",
+          onclick: (e) => withBusy(e.currentTarget, async () => { await POST(P("/report"), { open: true }); S.ov = await GET(P()); renderTabsOnly(); }),
+        }, "Open report")),
+      h("div", { class: "card-body stack" },
+        status,
+        h("p", { class: "faint small", style: "margin:0" }, "One row per exam, by section and name: name, section and UID (from students.csv), the score of each problem, and the total. A problem not graded yet is left empty, and so is that exam's total. A problem the student left blank scores 0. Change a grade on the Review tab, or a name in students.csv (Materials tab), then save again."),
+        tbl,
+        D.incomplete.length ? h("div", { class: "small muted" }, `No total yet (a problem is not graded): ${D.incomplete.join(", ")}. `, h("a", { href: `#/p/${S.pid}/grade` }, "Grade them →")) : null,
+        D.rows.some((r) => r[0].startsWith("(unidentified")) ? h("div", { class: "notice warn small" }, "Some exams have no name: add it in students.csv on the ", h("a", { href: `#/p/${S.pid}/materials` }, "Materials tab"), ".") : null,
+        D.no_exam.length ? h("div", { class: "faint small" }, `On the class list without an exam: ${D.no_exam.join(", ")}`) : null))));
+}
+
 // ------------------------------------------------------------------------------- settings
 function renderSettings(root) {
   const C = structuredClone(S.ov.config);
@@ -2193,6 +2564,7 @@ function renderSettings(root) {
   const check = (obj, key, label) => h("label", { class: "check" }, h("input", { type: "checkbox", checked: !!obj[key], onchange: (e) => { obj[key] = e.target.checked; } }), label);
   const path = (obj, key, mode, zip = false) => pathInput({ value: obj[key] || "", mode, zip, onChange: (v) => { obj[key] = v || null; } });
   const efforts = ["low", "medium", "high", "xhigh", "max"].map((x) => [x, x]);
+  const exam = isExam();
 
   // questions table
   const qBody = h("tbody", {});
@@ -2277,13 +2649,21 @@ function renderSettings(root) {
       await renderMain();
     }),
   }, "Save settings");
-  root.append(
-    card("Assignment",
+  root.append(...kids(
+    card(exam ? "Exam" : "Assignment",
       h("div", { class: "grid2" },
-        field("Course", bind(C, "course")), field("Assignment", bind(C, "assignment")),
+        field("Course", bind(C, "course")), field(exam ? "Exam name" : "Assignment", bind(C, "assignment")),
         field("Level", select(C, "level", [["graduate", "Graduate"], ["undergraduate", "Undergraduate"]])),
-        field("Rubric scoring", select(C.rubric, "scoring", [["negative", "Negative (deduct from full marks)"], ["positive", "Positive (earn points)"]])))),
-    card("Gradescope exports",
+        field("Rubric scoring", select(C.rubric, "scoring", [["negative", "Negative (deduct from full marks)"], ["positive", "Positive (earn points)"]])),
+        field("Grading harshness", harshnessSelect(C.grading.harshness, (v) => { C.grading.harshness = v; }), "Applies to grades made from now on; existing grades stay as they are."))),
+    exam ? card("Students' answers",
+      field("Answers", pathInput({ value: C.exam.answers || "", mode: "folder", zip: "File…", prompt: "Choose the students' answers (a folder of PDFs or one PDF)", onChange: (v) => { C.exam.answers = v || null; } }),
+        "A folder with one PDF per student (sub-folders are searched too), or one PDF of every exam scanned back to back."),
+      h("div", { class: "grid2" },
+        field("Pages per exam", bind(C.exam, "pages_per_exam", "int"), "Only for one combined PDF: each student's exam has this many pages. Empty: one PDF per student."),
+        field("Points where the exam shows none, optional", bind(C.exam, "default_points", "number"), "The same for every such problem, when the materials are made. Empty: set each one afterwards on the Materials tab.")),
+      h("p", { class: "faint small", style: "margin:0" }, "Relative paths are relative to the exam folder. After changing the answers, make the materials again for students.csv to list the new exams.")) : null,
+    exam ? null : card("Gradescope exports",
       field("Grades CSV (Download Grades)", path(C.gradescope, "scores_csv", "file")),
       field("Submissions (Export Submissions folder)", path(C.gradescope, "submissions_dir", "folder")),
       field("Evaluations (Export Evaluations folder), optional", path(C.gradescope, "evaluations_dir", "folder")),
@@ -2294,7 +2674,9 @@ function renderSettings(root) {
         field("Seconds between writes", bind(C.gradescope, "request_delay", "number"))),
       h("p", { class: "faint small", style: "margin:0" }, "Relative paths are relative to the homework folder.")),
     card("Questions",
-      h("p", { class: "muted small", style: "margin:0" }, "Read from the grades CSV (20 points each when Gradescope set none). The ids must match the rubric's Q numbers. Changing a problem's points rescales rubric.md and the grades already made."),
+      h("p", { class: "muted small", style: "margin:0" }, exam
+        ? "Read from the exam when the materials are made. The ids must match the rubric's Q numbers. Changing a problem's points rescales rubric.md and the grades already made."
+        : "Read from the grades CSV. When Gradescope set no points, give each problem its points on the Materials tab once the rubric exists. The ids must match the rubric's Q numbers. Changing a problem's points rescales rubric.md and the grades already made."),
       h("table", { class: "tbl" }, h("thead", {}, h("tr", {}, h("th", {}, "Id"), h("th", {}, "Title"), h("th", {}, "Points"), h("th", {}, ""))), qBody),
       h("div", {}, h("button", { class: "btn small", type: "button", onclick: () => { C.questions.push({ id: String(C.questions.length + 1), title: "", points: 10 }); drawQ(); } }, "+ Add question"))),
     card("AI model",
@@ -2314,18 +2696,23 @@ function renderSettings(root) {
         field("Default sections", sectionsInput),
         field("Image size (px, long side)", bind(C.grading, "max_image_px", "int")),
         field("JPEG quality", bind(C.grading, "jpeg_quality", "int"))),
-      field("Prefix for every Gradescope comment", bind(C.grading, "comment_prefix"), "e.g. “[AI-assisted grading] ”"),
+      exam ? null : field("Prefix for every Gradescope comment", bind(C.grading, "comment_prefix"), "e.g. “[AI-assisted grading] ”"),
       check(C.grading, "use_fallbacks", "Use the server-side fallback when a request is refused (Claude Fable, Opus and Sonnet; Haiku has none)")),
     card("Human review",
       check(C.grading, "require_approval", "Require approval of the materials before grading"),
-      h("p", { class: "faint small", style: "margin:0" }, "Off (the default): reviewing problems.md, solution.md, rubric.md and the grades is optional, and grading and uploading never wait for it. On: grading stays locked until the three files are approved, and locks again if one of them changes. One-Click Grading never reviews grades; it stops before grading if this is on and the files are not approved.")),
-    card("Late penalty",
+      h("p", { class: "faint small", style: "margin:0" }, exam
+        ? "Off (the default): reviewing problems.md, solution.md, rubric.md, students.csv and the grades is optional, and grading never waits for it. On: grading stays locked until the four files are approved, and locks again if one of them changes. One-Click Grading never reviews grades; it stops before grading if this is on and the files are not approved."
+        : "Off (the default): reviewing problems.md, solution.md, rubric.md and the grades is optional, and grading and uploading never wait for it. On: grading stays locked until the three files are approved, and locks again if one of them changes. One-Click Grading never reviews grades; it stops before grading if this is on and the files are not approved."),
+      exam ? h("p", { class: "faint small", style: "margin:0" }, "On an exam, a problem the student left blank scores 0 (and is flagged for review).")
+        : field("One-Click Grading: when the AI finds no answer to a question", select(C.grading, "one_click_no_answer", [["full", "Give full score (the default)"], ["hold", "Leave it for me to grade (not uploaded until I do)"]]),
+          "Full score is saved as a grade by “One-Click”, so the report and Gradescope show it; you can change it on the Review tab. It only applies to grades no one has looked at yet.")),
+    exam ? null : card("Late penalty",
       check(C.late_policy, "enabled", "Deduct points from late submissions"),
       h("table", { class: "tbl" }, h("thead", {}, h("tr", {}, h("th", {}, "More than (hours late)"), h("th", {}, "Deduct (% of points)"), h("th", {}, "Comment"), h("th", {}, ""))), lBody),
       h("div", {}, h("button", { class: "btn small", type: "button", onclick: () => { C.late_policy.rules.push({ after_hours: 0, penalty_fraction: 0.1, comment: "Late reduction." }); drawL(); } }, "+ Add rule")),
       h("p", { class: "faint small", style: "margin:0" }, "The rule with the largest threshold below the lateness applies, to each question. Changes apply to grades made afterwards.")),
     h("div", { class: "row", style: "margin-top:16px" }, saveBtn, h("span", { class: "faint small" }, "Saved to autograder.yaml. The first save keeps a copy of the hand-written file as autograder.yaml.bak."), grow(),
-      h("button", { class: "btn small ghost", type: "button", onclick: () => reveal("config") }, "Show autograder.yaml")));
+      h("button", { class: "btn small ghost", type: "button", onclick: () => reveal("config") }, "Show autograder.yaml"))));
 }
 
 // ----------------------------------------------------------------------------------- boot
@@ -2346,7 +2733,7 @@ window.addEventListener("hashchange", () => { onRoute().catch(fail); });
 async function boot() {
   $("#pill-key").addEventListener("click", settingsModal);
   $("#btn-settings").addEventListener("click", settingsModal);
-  $("#pill-gs").addEventListener("click", () => { if (S.pid) go("upload"); else settingsModal(); });
+  $("#pill-gs").addEventListener("click", () => { if (S.pid) go(isExam() ? "scores" : "upload"); else settingsModal(); });
   try {
     S.state = await GET("/api/state");
   } catch (e) {

@@ -28,10 +28,16 @@ class Submission:
     status: str = ""
     # TA scores already on Gradescope (present when the assignment was graded before export).
     existing_scores: dict[str, float | None] = field(default_factory=dict)
+    kind: str = "submission"  # "exam" in exam mode
+    source: str = ""  # exam mode: the file (and pages) this exam came from
 
     @property
     def display_name(self) -> str:
-        return ", ".join(s.name for s in self.students) or f"submission {self.submission_id}"
+        return ", ".join(s.name for s in self.students if s.name) or f"{self.kind} {self.submission_id}"
+
+    @property
+    def uids(self) -> list[str]:
+        return [s.sid for s in self.students if s.sid]
 
     @property
     def emails(self) -> list[str]:
@@ -56,7 +62,12 @@ def read_sections_csv(path: Path) -> dict[str, list[str]]:
 
 
 def build_roster(project: Project) -> tuple[list[Submission], list[ScoreRow]]:
-    """Returns (submissions with a PDF, roster rows for students who did not submit)."""
+    """Returns (submissions with a PDF, roster rows for students who did not submit). In exam mode:
+    one submission per exam file, and the class-list students with no exam."""
+    if project.is_exam:
+        from autograder.exam import build_exam_roster
+
+        return build_exam_roster(project)
     gs = project.config.gradescope
     scores_csv = project.resolve(gs.scores_csv)
     sub_dir = project.resolve(gs.submissions_dir)

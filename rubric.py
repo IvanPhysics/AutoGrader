@@ -232,6 +232,19 @@ def is_correct_marker(item: RubricItem) -> bool:
     return abs(item.weight) < 1e-9 and re.sub(r"[^a-z]", "", item.description.lower()) in {"correct", "fullcredit", "allcorrect"}
 
 
+def full_score_grade(q: RubricQuestion) -> tuple[list[str], float]:
+    """Rubric items and point adjustment that give question `q` full marks, the way Gradescope counts it
+    as graded: the 0-pt "Correct" item under negative scoring; every credit item under positive
+    scoring when they add up to the question's points (else a point adjustment)."""
+    if q.scoring == "negative":
+        marker = next((i for i in q.items if is_correct_marker(i)), None)
+        return ([marker.id] if marker else []), 0.0
+    earn = [i for i in q.items if i.weight > 0]
+    if earn and abs(sum(i.weight for i in earn) - q.points) < 1e-6:
+        return [i.id for i in earn], 0.0
+    return [], float(q.points)
+
+
 def normalize_applied(q: RubricQuestion, applied_ids: list[str]) -> list[str]:
     """Deduplicate, drop unknown ids, and drop a 0-pt "Correct" marker when deductions apply."""
     ids = [i for i in dict.fromkeys(applied_ids) if q.item(i) is not None]

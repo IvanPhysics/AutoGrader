@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -385,13 +386,21 @@ def push_rubric(
     *,
     commit: bool,
     log: Callable[[str], None] = print,
+    cancel=None,
 ) -> list[str]:
-    """Create rubric items that exist in rubric.md but not on Gradescope."""
+    """Create rubric items that exist in rubric.md but not on Gradescope.
+
+    An item Gradescope does not accept is checked again and tried once more; if it still fails, its
+    line says NOT CREATED and the other items are still created (grades that need it are then not
+    uploaded until it exists)."""
     gs = project.config.gradescope
     qmap = resolve_question_ids(project, client, rubric, log)
     qsubs = resolve_question_submissions(project, client, qmap, submissions, log)
     actions = []
     for q in rubric.questions:
+        if cancel is not None and cancel.is_set():
+            actions.append("Stopped: the remaining questions' rubric items were not checked.")
+            break
         qsid = next((v for (sid, qid), v in qsubs.items() if qid == q.id), None)
         if not qsid:
             actions.append(f"Q{q.id}: no submission found to read the Gradescope rubric from; skipped")
@@ -414,7 +423,31 @@ def push_rubric(
                 continue
             msg = f"Q{q.id}: create [{it.id}] {it.signed(q.scoring)} pts: {it.description}"
             if commit:
-                client.create_rubric_item(gs.course_id, qmap[q.id], ctx.csrf, it.description, it.weight)
-                msg += "  (created)"
+                ctx, result = _create_item(client, gs.course_id, qmap[q.id], qsid, ctx, it, log)
+                msg += f"  ({result})"
             actions.append(msg)
     return actions
+
+
+def _create_item(client: GradescopeClient, course_id: int, gs_qid: int, qsid, ctx, it, log) -> tuple[object, str]:
+    """Create one rubric item. When Gradescope's answer is an error (or none), the request may still have
+    worked: read the rubric again before trying once more, so the item is never added twice.
+    Returns the (possibly re-read) grading context and "created" or "NOT CREATED: <why>"."""
+    try:
+        client.create_rubric_item(course_id, gs_qid, ctx.csrf, it.description, it.weight)
+        return ctx, "created"
+    except NotLoggedIn:
+        raise
+    except GradescopeError as e:
+        log(f"  [{it.id}]: Gradescope did not confirm ({e}); checking its rubric before trying again …")
+    try:
+        time.sleep(client.retry_waits[0] if client.retry_waits else 0)
+        ctx = client.grading_context(course_id, gs_qid, qsid)  # fresh rubric and CSRF token
+        if any(norm(item_description(g)) == norm(it.description) for g in ctx.rubric_items):
+            return ctx, "created"
+        client.create_rubric_item(course_id, gs_qid, ctx.csrf, it.description, it.weight)
+        return ctx, "created"
+    except NotLoggedIn:
+        raise
+    except GradescopeError as e:
+        return ctx, f"NOT CREATED: {e}"

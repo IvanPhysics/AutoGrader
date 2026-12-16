@@ -409,3 +409,12 @@ details.help pre { background: var(--panel-2); padding: 8px 10px; border-radius:
 /* ---- API keys in Settings ---- */
 .key-block { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; }
 .key-block input { width: 100%; }
+
+/* exam mode */
+.choices { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.choice { display: flex; flex-direction: column; gap: 6px; text-align: left; padding: 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); color: var(--text); font: inherit; cursor: pointer; }
+.choice:hover, .choice:focus-visible { border-color: var(--accent); background: var(--accent-weak); }
+.choice b { font-size: 15px; }
+.csv-table td, .csv-table th { white-space: nowrap; }
+.csv-table tr.check-row td { background: var(--warn-weak); }
+.preview .csv-table { margin: 0; font-size: 12.5px; }

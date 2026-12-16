@@ -9,7 +9,7 @@ from typing import Callable
 from autograder import prompts
 from autograder.config import LatePolicy, Project
 from autograder.llm import LLMBase, LLMError, Usage, image_block
-from autograder.materials import course_desc, outline_text
+from autograder.materials import course_desc, outline_text, words
 from autograder.pdf import (
     PageInfo,
     analyze_and_render,
@@ -20,7 +20,15 @@ from autograder.pdf import (
 )
 from autograder.results import GradeStore, now
 from autograder.roster import Submission
-from autograder.rubric import Rubric, RubricQuestion, compute_score, fmt_pts, normalize_applied, sha256_file
+from autograder.rubric import (
+    Rubric,
+    RubricQuestion,
+    compute_score,
+    fmt_pts,
+    full_score_grade,
+    normalize_applied,
+    sha256_file,
+)
 
 MAX_IMAGES_PER_REQUEST = 100
 
@@ -53,7 +61,9 @@ def build_system(project: Project, rubric: Rubric) -> list[dict]:
         sentence = "Each question states whether its scoring is negative (deductions) or positive (credit)."
     text = prompts.GRADER_SYSTEM.format(
         course_desc=course_desc(project),
+        mode_note=words(project)["mode_note"],
         scoring_sentence=sentence,
+        harshness_rules=prompts.HARSHNESS_RULES[project.config.grading.harshness],
         problems=project.material("problems").read_text(encoding="utf-8"),
         solution=project.material("solution").read_text(encoding="utf-8"),
         rubric=project.material("rubric").read_text(encoding="utf-8"),
@@ -83,7 +93,7 @@ def build_content(job: Job, pages: list[PageInfo], scope: str, max_images: int =
     blocks: list[dict] = [
         {
             "type": "text",
-            "text": f"Submission {job.submission.submission_id}. {where}",
+            "text": f"Submission {submission_label(job.submission)}. {where}",
         }
     ]
     for p in pages[:max_images]:
@@ -164,6 +174,12 @@ def grade_job(
         ids = []
         adj = -q.points if q.scoring == "negative" else 0.0
         adjustment_reason = "No answer to this question was found in the submission."
+    elif cfg.grading.harshness == "angelic" and data.get("final_answers_correct"):
+        # Angelic: a correct answer is worth full points, whatever else the model ticked.
+        if compute_score(q, ids, adj) < q.points - 1e-9:
+            reasons.append("every final answer is correct, so full points (Angelic), but the AI had also taken points off")
+        ids, adj = full_score_grade(q)
+        adjustment_reason = "Every final answer is correct (Angelic grading)." if adj else ""
     if not ids and abs(adj) < 1e-9 and answer_found:
         reasons.append("no rubric item applied")
     if abs(adj) > 1e-9 and answer_found:
@@ -187,6 +203,7 @@ def grade_job(
         "pages_used": [p.number for p in selected],
         "page_scope": scope,
         "model": llm.model,
+        "harshness": cfg.grading.harshness,
         "graded_at": now(),
         "rubric_sha256": rubric_hash,
         "override": None,
@@ -221,8 +238,11 @@ def plan_jobs(
 
 
 def prepare_pages(project: Project, sub: Submission) -> list[PageInfo]:
+    from autograder.exam import drops_cover
+
     g = project.config.grading
-    return analyze_and_render(sub.pdf_path, project.pages_dir / sub.submission_id, g.max_image_px, g.jpeg_quality)
+    return analyze_and_render(sub.pdf_path, project.pages_dir / sub.submission_id, g.max_image_px, g.jpeg_quality,
+                              drop_cover=drops_cover(project))
 
 
 def needs_auto_tags(project: Project, pages: list[PageInfo]) -> bool:
@@ -233,16 +253,30 @@ def needs_auto_tags(project: Project, pages: list[PageInfo]) -> bool:
     )
 
 
+def submission_label(sub: Submission) -> str:
+    """The submission as named in a grading request: Gradescope's number, or an exam's anonymous token."""
+    if sub.kind == "exam":
+        from autograder.exam import anon_label
+
+        return anon_label(sub.submission_id)
+    return sub.submission_id
+
+
 def auto_tag(project: Project, sub: Submission, pages: list[PageInfo], llm: LLMBase) -> tuple[list[PageInfo], Usage]:
     """One low-resolution pass that maps pages to questions for a submission without page tags."""
-    small = analyze_and_render(sub.pdf_path, project.pages_dir / sub.submission_id / "small", 900, 70)
+    from autograder.exam import drops_cover
+
+    small = analyze_and_render(sub.pdf_path, project.pages_dir / sub.submission_id / "small", 900, 70,
+                               drop_cover=drops_cover(project))
     limit = min(MAX_IMAGES_PER_REQUEST, getattr(llm, "max_images", MAX_IMAGES_PER_REQUEST))
     content = [p for p in small if p.kind == "content"][:limit]
     blocks: list[dict] = []
     for p in content:
         blocks += [{"type": "text", "text": f"[Page {p.number}]"}, image_block(p.image)]
     blocks.append({"type": "text", "text": "List the questions on each page."})
-    system = prompts.TAG_PAGES.format(course_desc=course_desc(project), outline=outline_text(project))
+    w = words(project)
+    system = prompts.TAG_PAGES.format(course_desc=course_desc(project), outline=outline_text(project),
+                                      work=w["work"], untagged=w["untagged"])
     data, usage = llm.json(system, blocks, prompts.TAG_SCHEMA, max_tokens=8000, effort="low",
                            tag=f"tag_{sub.submission_id}")
     valid = {q.id for q in project.config.questions}
@@ -309,7 +343,7 @@ def run_grading(
     """Grade `jobs`. `cancel` (a threading.Event) stops before the next question; finished grades
     are kept. `on_progress(done, total)` is called after every question."""
     system = build_system(project, rubric)
-    schema = prompts.grading_schema(rubric.all_item_ids)
+    schema = prompts.grading_schema(rubric.all_item_ids, project.config.grading.harshness)
     rubric_hash = sha256_file(project.material("rubric"))
     pages_cache: dict[str, list[PageInfo]] = {}
 
@@ -333,6 +367,7 @@ def run_grading(
                 progress(f"  could not tag pages ({e}); every page will be sent for each question")
 
     counts = {"graded": 0, "errors": 0, "flagged": 0, "cancelled": 0}
+    progress(f"Grading harshness: {project.config.grading.harshness.capitalize()}")
 
     def work(job: Job):
         if cancel is not None and cancel.is_set():

@@ -7,10 +7,15 @@ A *project* is one folder per homework assignment::
       inputs/problems/         problem statement(s)              (always provided)
       inputs/solutions/        instructor solution, if any        (optional)
       inputs/rubric/           instructor rubric, if any          (optional)
+      inputs/students/         class list (exam mode only)        (optional)
       materials/               problems.md, solution.md, rubric.md  -> reviewed by a human
+                               (+ students.csv in exam mode: whose exam each file is)
       results/                 grades.json, grades.csv, report.html
       gradescope/              upload plans and journals
       .autograder/             approval record, rendered page images, API logs
+
+``mode`` is ``homework`` (Gradescope in, Gradescope out) or ``exam`` (scanned exams in,
+``results/exam_scores.csv`` out; see :mod:`autograder.exam`).
 """
 
 from __future__ import annotations
@@ -25,11 +30,18 @@ from autograder.providers import default_model, provider_of_model
 
 CONFIG_NAME = "autograder.yaml"
 
+# How strictly the AI applies the rubric; the wording is prompts.HARSHNESS_RULES.
+Harshness = Literal["harsh", "standard", "angelic"]
+
 
 class QuestionSpec(BaseModel):
     id: str
     title: str
     points: float
+    # Where the points come from. "default" = nobody decided them yet: ``points`` is only a
+    # placeholder until you set them or One-Click Grading has the AI choose. None = a file from
+    # before this was recorded (the points count as decided).
+    points_from: Literal["gradescope", "problems", "rubric", "solution", "ai", "you", "default"] | None = None
 
 
 class GradescopeConfig(BaseModel):
@@ -57,6 +69,21 @@ class InputsConfig(BaseModel):
     problems: str = "inputs/problems"
     solutions: str = "inputs/solutions"
     rubric: str = "inputs/rubric"
+    # Exam mode: the class list (CSV with name, UID, section; optional).
+    students: str = "inputs/students"
+
+
+class ExamConfig(BaseModel):
+    """Exam mode only (``mode: exam``)."""
+
+    # The students' answers: a folder with one PDF per student (sub-folders are searched too), or
+    # one PDF with every student's exam scanned back to back (then set pages_per_exam).
+    answers: str | None = None
+    # For one combined PDF: how many pages each student's exam has. Empty: the PDF is one exam.
+    pages_per_exam: int | None = None
+    # Points for every problem whose points the exam does not print. Empty: you set them after the
+    # materials are made, or One-Click Grading has the AI choose them.
+    default_points: float | None = None
 
 
 class RubricConfig(BaseModel):
@@ -76,6 +103,10 @@ class GradingConfig(BaseModel):
     base_url: str | None = None
     effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
     prepare_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
+    # harsh = every flaw costs points and a correct answer needs the work that supports it;
+    # standard = apply the rubric as written; angelic = only the final answers count: when they are
+    # all correct the question gets full points, whatever the work looks like.
+    harshness: Harshness = "angelic"
     workers: int = 4
     max_image_px: int = 1568
     jpeg_quality: int = 80
@@ -93,6 +124,10 @@ class GradingConfig(BaseModel):
     require_approval: bool = False
     # Prepended to every comment posted to Gradescope, e.g. "[AI-assisted grading] ".
     comment_prefix: str = ""
+    # One-Click Grading, for a question where the AI found no answer in the student's pages:
+    # full = give it full score (saved as a grade by "One-Click"; change it on the Review tab),
+    # hold = leave it for you to grade; it is not uploaded until you do.
+    one_click_no_answer: Literal["full", "hold"] = "full"
 
     @model_validator(mode="before")
     @classmethod
@@ -102,6 +137,8 @@ class GradingConfig(BaseModel):
         if not isinstance(data, dict):
             return data
         data = dict(data)
+        if isinstance(data.get("harshness"), str):
+            data["harshness"] = data["harshness"].strip().lower()  # "Angelic" typed by hand
         model = str(data.get("model") or "").strip()
         provider = data.get("provider")
         if not provider:
@@ -131,6 +168,9 @@ class LatePolicy(BaseModel):
 
 
 class ProjectConfig(BaseModel):
+    # homework: grade a Gradescope assignment and upload the grades. exam: grade scanned exams and
+    # write results/exam_scores.csv (nothing goes to Gradescope).
+    mode: Literal["homework", "exam"] = "homework"
     course: str = ""
     assignment: str = ""
     level: Literal["undergraduate", "graduate"] = "graduate"
@@ -142,6 +182,7 @@ class ProjectConfig(BaseModel):
     rubric: RubricConfig = Field(default_factory=RubricConfig)
     grading: GradingConfig = Field(default_factory=GradingConfig)
     late_policy: LatePolicy = Field(default_factory=LatePolicy)
+    exam: ExamConfig = Field(default_factory=ExamConfig)
 
 
 class Project:
@@ -166,6 +207,16 @@ class Project:
     def save(self) -> None:
         data = self.config.model_dump(mode="json")
         (self.root / CONFIG_NAME).write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
+
+    def save_questions(self) -> None:
+        """Save only the problems and their points. Choices made for one run (``--model``) and settings
+        changed in the app while a job runs stay as they are in the file."""
+        cfg_file = self.root / CONFIG_NAME
+        if not cfg_file.exists():
+            return self.save()
+        data = yaml.safe_load(cfg_file.read_text()) or {}
+        data["questions"] = [q.model_dump(mode="json") for q in self.config.questions]
+        cfg_file.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
 
     # ----------------------------------------------------------------- paths
     def resolve(self, p: str | None) -> Path | None:
@@ -202,19 +253,25 @@ class Project:
     def grades_path(self) -> Path:
         return self.results_dir / "grades.json"
 
+    @property
+    def is_exam(self) -> bool:
+        return self.config.mode == "exam"
+
     def material(self, name: str) -> Path:
-        return self.materials_dir / f"{name}.md"
+        # students.csv (exam mode) is a table; the other materials are Markdown.
+        return self.materials_dir / (f"{name}.csv" if name == "students" else f"{name}.md")
 
     def ensure_dirs(self) -> None:
-        for d in (
+        dirs = [
             self.materials_dir,
             self.results_dir,
-            self.gradescope_dir,
             self.state_dir,
             self.resolve(self.config.inputs.problems),
             self.resolve(self.config.inputs.solutions),
             self.resolve(self.config.inputs.rubric),
-        ):
+        ]
+        dirs += [self.resolve(self.config.inputs.students)] if self.is_exam else [self.gradescope_dir]
+        for d in dirs:
             d.mkdir(parents=True, exist_ok=True)
 
     @property

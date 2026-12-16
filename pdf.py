@@ -74,11 +74,17 @@ def tag_matches(tag: str, question_id: str) -> bool:
     return tag == question_id or tag.startswith(question_id + ".") or question_id.startswith(tag + ".")
 
 
-def analyze_and_render(pdf_path: Path, out_dir: Path, max_px: int = 1568, quality: int = 80) -> list[PageInfo]:
-    """Classify every page and render content pages to JPEG (cached in out_dir)."""
+def analyze_and_render(pdf_path: Path, out_dir: Path, max_px: int = 1568, quality: int = 80,
+                       drop_cover: bool = True) -> list[PageInfo]:
+    """Classify every page and render content pages to JPEG (cached in out_dir).
+
+    ``drop_cover=False`` keeps leading pages that look like Gradescope's grade summary: a scanned
+    exam's cover page can carry a score table ("1. ___ / 20 pts") and the student's name."""
     out_dir.mkdir(parents=True, exist_ok=True)
     index_file = out_dir / "pages.json"
     stamp = {"v": CACHE_VERSION, "pdf_size": pdf_path.stat().st_size, "max_px": max_px, "quality": quality}
+    if not drop_cover:  # only then, so caches made before this option stay valid
+        stamp["keep_cover"] = True
     if index_file.exists():
         cached = json.loads(index_file.read_text())
         if cached.get("stamp") == stamp and all(
@@ -91,7 +97,7 @@ def analyze_and_render(pdf_path: Path, out_dir: Path, max_px: int = 1568, qualit
     leading = True
     for i, page in enumerate(doc):
         text = page.get_text()
-        if leading and is_cover_page(text):
+        if leading and drop_cover and is_cover_page(text):
             pages.append(PageInfo(i + 1, "cover", None))
             continue
         leading = False

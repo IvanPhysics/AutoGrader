@@ -1,6 +1,9 @@
 """Human review outputs: ``results/grades.csv`` and a self-contained ``results/report.html``.
 If the Gradescope grades CSV already contains scores (e.g. a TA graded the assignment), the report
-also compares AutoGrader with those scores."""
+also compares AutoGrader with those scores.
+
+Exam mode writes ``results/exam_scores.csv`` instead of grades.csv: Name, Section, UID, one column
+per problem and the exam total (:func:`write_exam_csv`)."""
 
 from __future__ import annotations
 
@@ -78,6 +81,61 @@ def write_csv(project: Project, rubric: Rubric, rows: list[dict], path: Path) ->
                     ]
                     + ["yes" if row["flagged"] else "", " | ".join(notes)]
                 )
+
+
+def csv_path(project: Project) -> Path:
+    """The CSV `report` writes: results/exam_scores.csv for an exam, results/grades.csv otherwise."""
+    return project.results_dir / ("exam_scores.csv" if project.is_exam else "grades.csv")
+
+
+def exam_table(rubric: Rubric, rows: list[dict], exams: list[Submission] | None = None) -> dict:
+    """The exam score sheet: {"header": [...], "rows": [[...]], "incomplete": [names]}. One row per
+    exam, ordered by section and then name. A problem without a usable grade is left empty, and so
+    is the total of an exam that is not completely graded, so no partial sum passes for a score.
+    ``exams``: every exam, so that those with no grade at all get a (blank) row too."""
+    header = ["Name", "Section", "UID"] + [f"Q{q.id} ({fmt_pts(q.points)} pts)" for q in rubric.questions] \
+        + [f"Total ({fmt_pts(rubric.total_points)} pts)"]
+    seen = {row["sub"].submission_id for row in rows}
+    rows = list(rows) + [{"sub": s, "q": {}, "total": None} for s in exams or [] if s.submission_id not in seen]
+    out, incomplete = [], []
+    for row in rows:
+        sub: Submission = row["sub"]
+        st = sub.students[0] if sub.students else None
+        name = st.name if st and st.name else f"(unidentified: {sub.submission_id})"
+        cells = [fmt_pts(row["q"][q.id]["eff"]["score"]) if row["q"].get(q.id, {}).get("eff") else "" for q in rubric.questions]
+        complete = all(cells)
+        if not complete:
+            incomplete.append(name)
+        out.append([name, ";".join(sub.sections), st.sid if st else ""] + cells
+                   + [fmt_pts(row["total"]) if complete and row["total"] is not None else ""])
+    out.sort(key=lambda r: (r[1] == "", r[1].lower(), r[0].startswith("(unidentified"), r[0].lower()))
+    return {"header": header, "rows": out, "incomplete": incomplete}
+
+
+def write_exam_csv(project: Project, rubric: Rubric, rows: list[dict], path: Path,
+                   exams: list[Submission] | None = None) -> dict:
+    table = exam_table(rubric, rows, exams)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(table["header"])
+        w.writerows(table["rows"])
+    return table
+
+
+def write_reports(project: Project, rubric: Rubric, store: GradeStore, rows: list[dict]) -> tuple[Path, Path]:
+    """The CSV (grades.csv, or exam_scores.csv for an exam) and report.html. Returns their paths.
+    An exam's score sheet always lists every exam, whatever ``rows`` were selected for the report."""
+    out_csv, out_html = csv_path(project), project.results_dir / "report.html"
+    if project.is_exam:
+        from autograder.roster import build_roster
+
+        exams = build_roster(project)[0]
+        write_exam_csv(project, rubric, collect(project, rubric, store, exams), out_csv, exams)
+    else:
+        write_csv(project, rubric, rows, out_csv)
+    write_html(project, rubric, store, rows, out_html)
+    return out_csv, out_html
 
 
 def comparison(rubric: Rubric, rows: list[dict]) -> dict | None:
@@ -163,9 +221,10 @@ def write_html(project: Project, rubric: Rubric, store: GradeStore, rows: list[d
         f"<title>AutoGrader report</title><style>{CSS}</style></head><body><main>",
         f"<h1>{_e(project.title)} - AutoGrader report</h1>",
         f"<div class=muted>Generated {_e(store.data.get('updated_at', ''))}. Rubric: materials/rubric.md. "
-        "Flagged cells need a human look before uploading.</div>",
+        + ("Scores: results/exam_scores.csv. Flagged cells need a human look.</div>" if project.is_exam
+           else "Flagged cells need a human look before uploading.</div>"),
         "<div class=stats>",
-        f"<div class=stat><b>{len(rows)}</b>submissions graded</div>",
+        f"<div class=stat><b>{len(rows)}</b>{'exams' if project.is_exam else 'submissions'} graded</div>",
         f"<div class=stat><b>{flagged}</b>need review</div>",
         f"<div class=stat><b>{fmt_pts(round(mean, 1)) if mean is not None else '-'}</b>mean / {fmt_pts(rubric.total_points)}</div>",
         f"<div class=stat><b>{'$%.2f' % cost if cost is not None else '-'}</b>API cost so far</div>",
@@ -219,10 +278,12 @@ def write_html(project: Project, rubric: Rubric, store: GradeStore, rows: list[d
         sub = row["sub"]
         late = f" &middot; late {sub.lateness_hours:.1f} h" if sub.lateness_seconds > 0 else ""
         badge = "<span class='tag warn'>review</span>" if row["flagged"] else ""
+        who = sub.emails or [f"UID {u}" for u in sub.uids]
+        where = f"exam file {sub.source or sub.submission_id}" if project.is_exam else f"submission {sub.submission_id}"
         out.append(
             f"<details id='s{_e(sub.submission_id)}'><summary>{_e(sub.display_name)} "
-            f"<span class=muted>({_e(', '.join(sub.emails))}; section {_e(', '.join(sub.sections) or '-')}; "
-            f"submission {_e(sub.submission_id)}{late})</span>{badge}</summary>"
+            f"<span class=muted>({_e(', '.join(who) or '-')}; section {_e(', '.join(sub.sections) or '-')}; "
+            f"{_e(where)}{late})</span>{badge}</summary>"
         )
         for q in rubric.questions:
             cell = row["q"].get(q.id)
@@ -240,7 +301,8 @@ def write_html(project: Project, rubric: Rubric, store: GradeStore, rows: list[d
                 out.append(f"<span class='tag warn'>review: {_e(raw.get('review_reason'))}</span>")
             elif raw.get("reviewed"):
                 out.append(f"<span class='tag ok'>reviewed</span> <span class=muted>(was flagged: {_e(raw.get('review_reason'))})</span>")
-            out.append(f" <span class=muted>confidence {raw.get('confidence', 0):.2f}</span><ul>")
+            out.append(f" <span class=muted>confidence {raw.get('confidence', 0):.2f}"
+                       f"{', ' + _e(raw['harshness']) + ' grading' if raw.get('harshness') else ''}</span><ul>")
             for iid in eff["applied_item_ids"]:
                 it = q.item(iid)
                 out.append(f"<li><code>[{_e(iid)}]</code> {_e(it.signed(q.scoring))} pts: {_e(it.description)}</li>")

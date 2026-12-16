@@ -27,9 +27,10 @@ import webbrowser
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import get_args
 from urllib.parse import parse_qs, unquote, urlparse
 
-from autograder.config import CONFIG_NAME, Project, ProjectConfig
+from autograder.config import CONFIG_NAME, Harshness, Project, ProjectConfig
 from autograder.credentials import all_key_status, api_key_status, forget_api_key, save_api_key
 from autograder.points import DEFAULT_POINTS
 from autograder.providers import PROVIDERS, public_info
@@ -41,6 +42,12 @@ DEFAULT_WORKSPACE = Path(__file__).resolve().parents[1] / "homeworks"
 MAX_BODY = 20 * 1024 * 1024
 PLAN_TTL_S = 30 * 60
 INPUT_KINDS = ("problems", "solutions", "rubric")
+EXAM_INPUT_KINDS = INPUT_KINDS + ("students",)
+
+
+def input_kinds(p: Project) -> tuple[str, ...]:
+    """The inputs/ folders a project has: exams also have a class list (inputs/students)."""
+    return EXAM_INPUT_KINDS if p.is_exam else INPUT_KINDS
 
 
 class ApiError(Exception):
@@ -72,11 +79,19 @@ class Job:
         self.started = time.time()
         self.finished: float | None = None
         self.step: str | None = None  # One-Click Grading: the step running now
+        self.log_file: Path | None = None  # a copy of the log in the homework folder, kept after the app quits
         self._lock = threading.Lock()
 
     def log(self, msg="") -> None:
+        lines = str(msg).splitlines() or [""]
         with self._lock:
-            self.lines.extend(str(msg).splitlines() or [""])
+            self.lines.extend(lines)
+            if self.log_file is not None:
+                try:
+                    with open(self.log_file, "a", encoding="utf-8") as f:
+                        f.write("".join(f"{time.strftime('%H:%M:%S')}  {x}\n" for x in lines))
+                except OSError:
+                    self.log_file = None  # the log stays on the page
 
     def set_progress(self, done: int, total: int) -> None:
         self.progress = [done, total]
@@ -210,6 +225,15 @@ class App:
                 raise ApiError(409, f"“{busy.title}” is still running. Wait for it to finish or cancel it first.")
             job = Job(kind, title, pid)
             self.jobs[job.id] = job
+            root = self._roots.get(pid) if pid else None
+        if root is not None:
+            try:
+                folder = root / ".autograder" / "job_logs"
+                folder.mkdir(parents=True, exist_ok=True)
+                job.log_file = folder / f"{time.strftime('%Y%m%d-%H%M%S')}_{kind}.log"
+                job.log_file.write_text(f"{title} — started {time.strftime('%Y-%m-%d %H:%M:%S')}\n", encoding="utf-8")
+            except OSError:
+                job.log_file = None
 
         def run():
             try:
@@ -224,8 +248,20 @@ class App:
                     job.log(f"Error: {job.error}")
                     job.status = "error"
                     traceback.print_exc()
+                    if job.log_file is not None:  # the details, for working out what went wrong later
+                        try:
+                            with open(job.log_file, "a", encoding="utf-8") as f:
+                                f.write("\n" + traceback.format_exc())
+                        except OSError:
+                            pass
             finally:
                 job.finished = time.time()
+                if job.log_file is not None:
+                    try:
+                        with open(job.log_file, "a", encoding="utf-8") as f:
+                            f.write(f"— {job.status}, {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                    except OSError:
+                        pass
 
         threading.Thread(target=run, name=f"job-{kind}", daemon=True).start()
         return {"job": job.to_dict()}
@@ -285,14 +321,14 @@ class App:
             running = [j.to_dict(since=10**9) for j in self.jobs.values() if j.status == "running"]
         return {
             "workspace": str(self.workspace), "api_key": api_key_status(), "api_keys": all_key_status(),
-            "providers": public_info(), "projects": projects, "default_points": DEFAULT_POINTS,
+            "providers": public_info(), "projects": projects,
             "last_model": self.settings.get("last_model"),
             "jobs": running, "user": getpass.getuser(), "platform": sys.platform,
             "can_pick": sys.platform == "darwin",
         }
 
     def _summary(self, pid: str, root: Path) -> dict:
-        from autograder.materials import MATERIALS, approval_status
+        from autograder.materials import approval_status, materials_for
         from autograder.results import pending_review
 
         try:
@@ -316,9 +352,9 @@ class App:
             except (OSError, ValueError):
                 pass
         return {
-            "id": pid, "path": str(root), "title": p.title, "course": p.config.course,
+            "id": pid, "path": str(root), "title": p.title, "course": p.config.course, "mode": p.config.mode,
             "assignment": p.config.assignment, "approved": approved,
-            "materials": {n: p.material(n).exists() for n in MATERIALS},
+            "materials": {n: p.material(n).exists() for n in materials_for(p)},
             "grades": {"submissions": subs, "graded": graded, "pending": pending, "errors": errors},
             "outside_workspace": self.workspace not in root.parents,
         }
@@ -374,7 +410,7 @@ class App:
         return {"cancelled": False, "paths": [p.rstrip("/") if len(p) > 1 else p for p in paths]}
 
     def create_project(self, q, body):
-        from autograder.project_init import init_project
+        from autograder.project_init import init_exam_project, init_project
 
         folder = (body.get("folder") or "").strip()
         if not folder:
@@ -386,23 +422,41 @@ class App:
             root = self.workspace / folder
         course_id = body.get("course_id")
         provider, model = self._pick_model(body)
-        default_points = _num(body.get("default_points"), DEFAULT_POINTS)
-        if not default_points > 0:
-            raise ApiError(400, "Points per problem must be more than 0.")
+        harshness = body.get("harshness") or None
+        if harshness and harshness not in get_args(Harshness):
+            raise ApiError(400, "harshness must be harsh, standard or angelic")
+        exam = body.get("mode") == "exam"
+        pages = body.get("pages_per_exam")
+        if exam and str(pages or "").strip():
+            if not str(pages).strip().isdigit() or int(pages) < 1:
+                raise ApiError(400, "Pages per exam must be a whole number (1 or more), or empty.")
         try:
-            project = init_project(
+            if exam:
+                project = init_exam_project(
+                    root, answers=(body.get("answers") or "").strip(), exam_files=_list(body.get("problems")),
+                    pages_per_exam=int(pages) if str(pages or "").strip() else None,
+                    course=body.get("course") or "", exam=body.get("assignment") or "",
+                    level=body.get("level") or "graduate", scoring=body.get("scoring") or "negative",
+                    solutions=_list(body.get("solutions")), rubric=_list(body.get("rubric")),
+                    students=_list(body.get("students")),
+                )
+            else:
+                project = init_project(
                 root, course=body.get("course") or "", assignment=body.get("assignment") or "",
                 level=body.get("level") or "graduate", scoring=body.get("scoring") or "negative",
                 scores_csv=body.get("scores_csv") or None, submissions_dir=body.get("submissions_dir") or None,
                 evaluations_dir=body.get("evaluations_dir") or None,
                 course_id=int(course_id) if str(course_id or "").strip().isdigit() else None,
                 problems=_list(body.get("problems")), solutions=_list(body.get("solutions")),
-                rubric=_list(body.get("rubric")), default_points=default_points,
-            )
+                rubric=_list(body.get("rubric")),
+                )
         except FileExistsError as e:
             raise ApiError(409, f"{e}. Pick another folder name, or open the existing homework.")
         except (FileNotFoundError, ValueError) as e:
             raise ApiError(400, str(e))
+        if harshness:
+            project.config.grading.harshness = harshness
+            project.save()
         if provider:
             project.config.grading.provider, project.config.grading.model = provider, model
             project.config = ProjectConfig.model_validate(project.config.model_dump(mode="json"))
@@ -584,8 +638,9 @@ class App:
 
     # ================================================================ endpoints: one homework
     def overview(self, q, body, pid):
-        from autograder.materials import MATERIALS, approval_file, approval_status, check_materials, grading_gate, input_files
-        from autograder.results import pending_review
+        from autograder.materials import approval_file, approval_status, check_materials, grading_gate, input_files, materials_for
+        from autograder.report import csv_path
+        from autograder.results import other_harshness, pending_review
 
         p = self.project(pid)
         errors, warnings = check_materials(p)
@@ -598,11 +653,17 @@ class App:
             except ValueError:
                 rec = None
         inputs = {}
-        for kind in INPUT_KINDS:
+        for kind in input_kinds(p):
             folder = p.resolve(getattr(p.config.inputs, kind))
+            if kind == "students":  # the class list: CSV files, read here and never sent to the AI
+                from autograder.exam import class_list_files
+
+                files = class_list_files(p)
+            else:
+                files = input_files(folder) if folder else []
             inputs[kind] = {
                 "folder": str(folder) if folder else None,
-                "files": [{"name": f.name, "size": f.stat().st_size} for f in input_files(folder)] if folder else [],
+                "files": [{"name": f.name, "size": f.stat().st_size} for f in files],
             }
         gs = p.config.gradescope
         sources = {}
@@ -610,7 +671,7 @@ class App:
             path = p.resolve(getattr(gs, key))
             sources[key] = {"path": str(path) if path else None, "exists": bool(path and path.exists())}
         mats = {}
-        for n in MATERIALS:
+        for n in materials_for(p):
             f = p.material(n)
             mats[n] = {"exists": f.exists(), "size": f.stat().st_size if f.exists() else 0,
                        "modified": f.stat().st_mtime if f.exists() else None}
@@ -630,29 +691,53 @@ class App:
                 counts["errors"] += r.get("status") != "graded"
                 counts["pending"] += pending_review(r)
                 counts["overrides"] += bool(r.get("override"))
+        counts["other_harshness"] = other_harshness(store.data, p.config.grading.harshness)
         busy = self.busy_job(pid)
-        from autograder.points import describe_mismatches, gradescope_points, mismatches
+        from autograder.points import SOURCE_WORDS, describe_mismatches, gradescope_points, mismatches, undecided
 
-        gs_pts = gradescope_points(p)
+        gs_pts = {} if p.is_exam else gradescope_points(p)
         diff = mismatches(p)
         points = {
-            "questions": [{"id": x.id, "title": x.title, "points": x.points, "gradescope": gs_pts.get(x.id)}
+            "questions": [{"id": x.id, "title": x.title, "points": x.points, "gradescope": gs_pts.get(x.id),
+                           "from": x.points_from, "source": SOURCE_WORDS.get(x.points_from, "")}
                           for x in p.config.questions],
             "total": sum(x.points for x in p.config.questions),
             "gradescope_mismatch": diff, "mismatch_text": describe_mismatches(diff) if diff else "",
             "gradescope_unset": bool(gs_pts) and all(abs(v - 1.0) < 1e-9 for v in gs_pts.values()),
-            "default": DEFAULT_POINTS,
+            "unset": [x.id for x in undecided(p)], "default": DEFAULT_POINTS,
         }
         return {
             "id": pid, "title": p.title, "root": str(p.root), "config": p.config.model_dump(mode="json"),
+            "mode": p.config.mode, "exam": self._exam_info(p) if p.is_exam else None,
             "points": points,
             "materials": mats, "check": {"errors": errors, "warnings": warnings},
             "approval": {"ok": ok, "reasons": reasons, "record": rec}, "inputs": inputs, "sources": sources,
             "gate": {"ok": gate_ok, "reasons": gate_reasons, "require_approval": p.config.grading.require_approval},
             "rubric": rub, "grades": counts, "cost": _usage_cost(store.data.get("usage", {})),
             "running_job": busy.to_dict(since=10**9) if busy else None,
-            "report": {"html": (p.results_dir / "report.html").exists(), "csv": (p.results_dir / "grades.csv").exists()},
+            "report": {"html": (p.results_dir / "report.html").exists(), "csv": csv_path(p).exists(),
+                       "csv_name": csv_path(p).name},
         }
+
+    def _exam_info(self, p: Project) -> dict:
+        """Where the answers are and what was found there (exam mode)."""
+        from autograder.exam import answers_path, class_list_files, from_gradescope, list_exams, read_class_list, read_students_file
+
+        src = answers_path(p)
+        info = {"answers": str(src) if src else None, "exists": bool(src and src.exists()),
+                "is_file": bool(src and src.is_file()), "pages_per_exam": p.config.exam.pages_per_exam,
+                "from_gradescope": from_gradescope(p), "exams": None, "error": None,
+                "class_list": [f.name for f in class_list_files(p)], "class_size": None, "listed": 0}
+        try:
+            info["exams"] = len(list_exams(p))
+        except Exception as e:  # shown on the page
+            info["error"] = str(e)
+        try:
+            info["class_size"] = len(read_class_list(p)) if info["class_list"] else None
+        except Exception as e:
+            info["error"] = info["error"] or str(e)
+        info["listed"] = len(read_students_file(p))
+        return info
 
     def save_config(self, q, body, pid):
         p = self.project(pid)
@@ -673,6 +758,9 @@ class App:
             raise ApiError(409, "A task is running for this homework. Change the points when it finishes.")
         if any(not x.points > 0 for x in cfg.questions):
             raise ApiError(400, "Settings not saved: every problem needs more than 0 points.")
+        for x in cfg.questions:
+            if x.id in changed:
+                x.points_from = "you"
         p.config = cfg
         p.save()
         out = {"config": p.config.model_dump(mode="json")}
@@ -712,6 +800,17 @@ class App:
         return {"config": p.config.model_dump(mode="json"), "provider": g.provider, "model": g.model,
                 "prepare_model": g.prepare_model, "key": api_key_status(provider=g.provider)}
 
+    def set_harshness(self, q, body, pid):
+        """Body: {"harshness": "harsh"|"standard"|"angelic"}. Grades already made stay as they are."""
+        p = self.project(pid)
+        value = body.get("harshness")
+        if value not in get_args(Harshness):
+            raise ApiError(400, "harshness must be harsh, standard or angelic")
+        self._backup_config(p)
+        p.config.grading.harshness = value
+        p.save()
+        return {"config": p.config.model_dump(mode="json")}
+
     def _backup_config(self, p: Project) -> None:
         cfg_file, backup = p.root / CONFIG_NAME, p.root / (CONFIG_NAME + ".bak")
         if cfg_file.exists() and "#" in cfg_file.read_text() and not backup.exists():
@@ -733,29 +832,40 @@ class App:
             raise ApiError(400, str(e))
         return {**res, "lines": summary_lines(res), "config": p.config.model_dump(mode="json")}
 
-    def _material_name(self, name: str) -> str:
-        from autograder.materials import MATERIALS
+    def _material_name(self, name: str, p: Project | None = None) -> str:
+        from autograder.materials import EXAM_MATERIALS, materials_for
 
-        if name not in MATERIALS:
+        if name not in (materials_for(p) if p is not None else EXAM_MATERIALS):
             raise ApiError(404, "unknown material")
         return name
 
     def get_material(self, q, body, pid, name):
         p = self.project(pid)
-        f = p.material(self._material_name(name))
-        return {"name": name, "exists": f.exists(), "text": f.read_text(encoding="utf-8") if f.exists() else ""}
+        f = p.material(self._material_name(name, p))
+        return {"name": name, "file": f.name, "exists": f.exists(), "text": f.read_text(encoding="utf-8") if f.exists() else ""}
 
     def put_material(self, q, body, pid, name):
         p = self.project(pid)
-        f = p.material(self._material_name(name))
+        f = p.material(self._material_name(name, p))
         text = body.get("text")
         if not isinstance(text, str):
             raise ApiError(400, "missing text")
+        if name == "students":
+            from autograder.exam import students_csv_error
+
+            err = students_csv_error(text)
+            if err:
+                raise ApiError(400, f"students.csv not saved: {err}.")
         f.parent.mkdir(parents=True, exist_ok=True)
-        tmp = f.with_suffix(".md.tmp")
+        tmp = f.with_name(f.name + ".tmp")
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, f)
-        return {"saved": True}
+        out = {"saved": True, "points": None}
+        if name == "rubric" and not self.busy_job(pid):  # points typed into a heading count for a problem without points
+            from autograder.points import decide_points
+
+            out["points"] = decide_points(p, None, store=self.store(p), log=lambda m: None)
+        return out
 
     def validate_rubric(self, q, body, pid):
         p = self.project(pid)
@@ -777,22 +887,29 @@ class App:
 
     def add_inputs(self, q, body, pid, kind):
         p = self.project(pid)
-        if kind not in INPUT_KINDS:
+        if kind not in input_kinds(p):
             raise ApiError(404, "unknown input kind")
         dest = p.resolve(getattr(p.config.inputs, kind))
         dest.mkdir(parents=True, exist_ok=True)
         added = []
-        for src in _list(body.get("paths")):
-            s = Path(src).expanduser()
+        paths = [Path(src).expanduser() for src in _list(body.get("paths"))]
+        for s in paths:
             if not s.is_file():
                 raise ApiError(400, f"{s} is not a file")
+            if kind == "students":
+                from autograder.exam import CLASS_LIST_EXT
+
+                if s.suffix.lower() not in CLASS_LIST_EXT:
+                    raise ApiError(400, f"{s.name}: the class list must be a CSV file (.csv, .tsv or .txt); "
+                                        "export it from your spreadsheet or Canvas as CSV.")
+        for s in paths:
             shutil.copy2(s, dest / s.name)
             added.append(s.name)
         return {"added": added}
 
     def remove_input(self, q, body, pid, kind, fname):
         p = self.project(pid)
-        if kind not in INPUT_KINDS or "/" in fname or fname.startswith("."):
+        if kind not in input_kinds(p) or "/" in fname or fname.startswith("."):
             raise ApiError(400, "bad file name")
         folder = p.resolve(getattr(p.config.inputs, kind))
         f = self._inside(folder, folder / fname)
@@ -804,10 +921,10 @@ class App:
         return {"removed": fname}
 
     def prepare(self, q, body, pid):
-        from autograder.materials import check_materials, prepare
+        from autograder.materials import check_materials, material_label, materials_for, prepare
 
         p = self.project(pid)
-        force = [x for x in _list(body.get("regenerate")) if x in ("problems", "solution", "rubric")]
+        force = [x for x in _list(body.get("regenerate")) if x in materials_for(p)]
         llm = self._llm(p, purpose="prepare")
 
         def usage_line(job):
@@ -819,12 +936,12 @@ class App:
         def fn(job):
             job.log("Preparing materials" + (f" (regenerating {', '.join(force)})" if force else "") + " …")
             try:
-                done = prepare(p, llm, force=force, log=job.log, cancel=job.cancel)
+                done = prepare(p, llm, force=force, log=job.log, cancel=job.cancel, store=self.store(p))
             except BaseException:
                 usage_line(job)  # failed requests are billed too; show what was spent
                 raise
             for k, v in done.items():
-                job.log(f"materials/{k}.md: {v}")
+                job.log(f"{material_label(p, k)}: {v}")
             if not done:
                 job.log("All materials already exist. Tick ‘regenerate’ to redo one.")
             c = usage_line(job)
@@ -833,7 +950,7 @@ class App:
                 job.log(f"warning: {w}")
             for e in errors:
                 job.log(f"error: {e}")
-            job.log("You can read and edit the three files now (optional), or go straight to grading.")
+            job.log("You can read and edit the files now (optional), or go straight to grading.")
             return {"done": done, "cost": c}
 
         return self.start_job("prepare", "Prepare materials", pid, fn)
@@ -872,7 +989,9 @@ class App:
         try:
             subs, missing = build_roster(p)
         except FileNotFoundError as e:
-            raise ApiError(400, f"{e}. Check the Gradescope export paths in Settings.")
+            raise ApiError(400, f"{e}." if p.is_exam else f"{e}. Check the Gradescope export paths in Settings.")
+        except ValueError as e:  # exam: no or unreadable answers
+            raise ApiError(400, str(e))
         store = self.store(p).snapshot()
         try:
             questions = [{"id": x.id, "title": x.title, "points": x.points} for x in Rubric.load(p.material("rubric")).questions]
@@ -883,6 +1002,7 @@ class App:
             qs = store.submissions.get(s.submission_id, {}).get("questions", {})
             rows.append({
                 "id": s.submission_id, "name": s.display_name, "emails": s.emails, "sections": s.sections,
+                "uids": s.uids, "source": s.source,
                 "late_hours": round(s.lateness_hours, 2), "pdf": s.pdf_path is not None,
                 "graded": sorted(k for k, r in qs.items() if r.get("status") == "graded"),
                 "pending": sum(pending_review(r) for r in qs.values()),
@@ -890,7 +1010,8 @@ class App:
         return {
             "sections": section_counts(subs), "default_sections": p.config.grading.sections,
             "submissions": rows, "questions": questions,
-            "missing": [{"name": m.name, "email": m.email, "sections": m.sections} for m in missing],
+            "missing": [{"name": m.name, "email": m.email, "uid": m.sid, "sections": m.sections} for m in missing],
+            "mode": p.config.mode,
         }
 
     def _plan(self, p: Project, body: dict):
@@ -938,7 +1059,7 @@ class App:
             store = self.store(p)  # the instance _plan loaded; shared with review edits while grading
             for s in skipped:
                 job.log(f"skip: {s}")
-            job.log(f"Grading {len(jobs)} question(s) for {len(selected)} submission(s) with {llm.model} …")
+            job.log(f"Grading {len(jobs)} question(s) for {len(selected)} {'exam' if p.is_exam else 'submission'}(s) with {llm.model} …")
             job.set_progress(0, len(jobs))
             counts = run_grading(p, rubric, jobs, llm, store, workers=workers, progress=job.log,
                                  cancel=job.cancel, on_progress=job.set_progress)
@@ -976,6 +1097,7 @@ class App:
             ex = [sub.existing_scores.get(x.id) for x in rubric.questions]
             out.append({
                 "id": sub.submission_id, "name": sub.display_name, "emails": sub.emails, "sections": sub.sections,
+                "uids": sub.uids, "source": sub.source,
                 "late_hours": round(sub.lateness_hours, 2), "total": r["total"], "complete": r["complete"],
                 "pending": r["flagged"], "cells": cells,
                 "gs_total": sum(ex) if ex and all(v is not None for v in ex) else None,
@@ -1024,6 +1146,7 @@ class App:
         return {
             "submission_id": sid, "student": sub.display_name if sub else sid,
             "emails": sub.emails if sub else [], "sections": sub.sections if sub else [],
+            "uids": sub.uids if sub else [], "source": sub.source if sub else "",
             "late_hours": round(sub.lateness_hours, 2) if sub else None,
             "question": {
                 "id": rq.id, "title": rq.title, "points": rq.points, "scoring": rq.scoring, "notes": rq.notes,
@@ -1103,7 +1226,7 @@ class App:
         return FileResponse(f, "image/jpeg")
 
     def report(self, q, body, pid):
-        from autograder.report import collect, write_csv, write_html
+        from autograder.report import collect, write_reports
         from autograder.roster import build_roster
 
         p = self.project(pid)
@@ -1113,12 +1236,36 @@ class App:
         store = self.store(p).snapshot()
         subs, _ = build_roster(p)
         rows = collect(p, rubric, store, subs)
-        csv_path, html_path = p.results_dir / "grades.csv", p.results_dir / "report.html"
-        write_csv(p, rubric, rows, csv_path)
-        write_html(p, rubric, store, rows, html_path)
+        csv_path, html_path = write_reports(p, rubric, store, rows)
         if body.get("open"):
             self._open(html_path)
         return {"csv": str(csv_path), "html": str(html_path)}
+
+    def exam_scores(self, q, body, pid):
+        """The exam score sheet as it would be written to results/exam_scores.csv (exam mode)."""
+        from autograder.report import collect, csv_path, exam_table
+        from autograder.roster import build_roster
+
+        p = self.project(pid)
+        if not p.is_exam:
+            raise ApiError(400, "Only exams have a score sheet; homework grades go to Gradescope.")
+        rubric = self._rubric(p)
+        store = self.store(p).snapshot()
+        try:
+            subs, missing = build_roster(p)
+        except (FileNotFoundError, ValueError) as e:
+            raise ApiError(400, str(e))
+        rows = collect(p, rubric, store, subs)
+        table = exam_table(rubric, rows, subs)
+        graded = {r["sub"].submission_id for r in rows}
+        f = csv_path(p)
+        return {
+            **table, "csv": str(f), "csv_exists": f.exists(), "csv_modified": f.stat().st_mtime if f.exists() else None,
+            "graded_after_csv": bool(f.exists() and p.grades_path.exists() and p.grades_path.stat().st_mtime > f.stat().st_mtime),
+            "exams": len(subs), "ungraded": [s.display_name for s in subs if s.submission_id not in graded],
+            "flagged": sum(1 for r in rows if r["flagged"]),
+            "no_exam": [m.name or m.sid for m in missing],
+        }
 
     def _open(self, path: Path, reveal: bool = False) -> None:
         if sys.platform == "darwin":
@@ -1130,12 +1277,21 @@ class App:
 
     def reveal(self, q, body, pid):
         p = self.project(pid)
+        from autograder.report import csv_path
+
         targets = {
             "project": (p.root, False), "materials": (p.materials_dir, False), "results": (p.results_dir, False),
-            "report": (p.results_dir / "report.html", False), "csv": (p.results_dir / "grades.csv", True),
+            "report": (p.results_dir / "report.html", False), "csv": (csv_path(p), True),
             "grades": (p.grades_path, True), "config": (p.root / CONFIG_NAME, True),
         }
-        for kind in INPUT_KINDS:
+        if p.is_exam:
+            from autograder.exam import answers_path
+
+            src = answers_path(p)
+            if src:
+                targets["answers"] = (src, src.is_file())
+            targets["open-csv"] = (csv_path(p), False)
+        for kind in input_kinds(p):
             targets[f"inputs:{kind}"] = (p.resolve(getattr(p.config.inputs, kind)), False)
         t = targets.get(body.get("target") or "")
         if t is None:
@@ -1147,11 +1303,17 @@ class App:
         return {"opened": str(path)}
 
     # ---------------------------------------------------------------- upload
+    @staticmethod
+    def _not_exam(p: Project) -> None:
+        if p.is_exam:
+            raise ApiError(400, "This is an exam: its scores go to results/exam_scores.csv (Scores tab), not to Gradescope.")
+
     def upload_plan(self, q, body, pid):
         from autograder.gradescope import GradescopeError
         from autograder.upload import build_plan, save_plan
 
         p = self.project(pid)
+        self._not_exam(p)
         rubric = self._rubric(p)
         if not p.grades_path.exists():
             raise ApiError(400, "No grades yet.")
@@ -1183,6 +1345,7 @@ class App:
         from autograder.upload import execute_plan
 
         p = self.project(pid)
+        self._not_exam(p)
         with self.lock:
             plan = self.plans.get(pid)
         if not plan or plan["id"] != body.get("plan_id"):
@@ -1216,7 +1379,8 @@ class App:
         from autograder.materials import input_files
 
         if not p.material("problems").exists() and not input_files(p.resolve(p.config.inputs.problems)):
-            raise ApiError(400, "Add the problem statement first (Materials tab → Your files).")
+            raise ApiError(400, "Add the exam first (Materials tab → Your files)." if p.is_exam else
+                           "Add the problem statement first (Materials tab → Your files).")
         opts = OneClickOptions(
             sections=_list(body.get("sections")) if "sections" in body else None,
             include_unassigned=bool(body.get("include_unassigned")), students=_list(body.get("students")),
@@ -1225,13 +1389,18 @@ class App:
             upload_comments=bool(body["upload_comments"]) if "upload_comments" in body else None,
             overwrite=bool(body.get("overwrite")), create_rubric_items=bool(body.get("create_rubric_items", True)),
             adjustment_only=bool(body.get("adjustment_only")),
+            no_answer=body.get("no_answer") if body.get("no_answer") in ("full", "hold") else None,
         )
+        if p.is_exam:
+            opts.upload = False
         try:
             _, selected = select(p, opts)
         except FileNotFoundError as e:
-            raise ApiError(400, f"{e}. Check the Gradescope export paths in Settings.")
+            raise ApiError(400, f"{e}." if p.is_exam else f"{e}. Check the Gradescope export paths in Settings.")
+        except ValueError as e:
+            raise ApiError(400, str(e))
         if not selected:
-            raise ApiError(400, "No submissions match the selection.")
+            raise ApiError(400, "No exams match the selection." if p.is_exam else "No submissions match the selection.")
         client = None
         if opts.upload:  # check before any money is spent
             if not p.config.gradescope.course_id:
@@ -1244,13 +1413,15 @@ class App:
 
         def fn(job):
             store = self.fresh_store(p)  # shared with review edits while the job runs
-            job.log(f"One-Click Grading of {len(selected)} submission(s): grading with {llm.label} ({llm.model})"
+            job.log(f"One-Click Grading of {len(selected)} {'exam' if p.is_exam else 'submission'}(s): grading with {llm.label} ({llm.model})"
                     + (f", materials with {prep_llm.model}." if prep_llm else "."))
             res = run_one_click(p, llm, opts, gs_client=client, store=store, log=job.log, cancel=job.cancel,
                                 on_progress=job.set_progress, on_step=lambda s: setattr(job, "step", s),
                                 prepare_llm=prep_llm)
             job.log("")
             job.log("Stopped. Everything finished so far is saved." if res.get("stopped") else
+                    "One-Click Grading finished. The scores are on the Scores tab (results/exam_scores.csv); change any "
+                    "grade on the Review tab, then save the CSV again." if p.is_exam else
                     "One-Click Grading finished. Look at any grade on the Review tab; you can change it and upload again.")
             return res
 
@@ -1262,6 +1433,7 @@ class App:
         from autograder.upload import push_rubric
 
         p = self.project(pid)
+        self._not_exam(p)
         rubric = self._rubric(p)
         if not p.config.gradescope.course_id:
             raise ApiError(400, "Enter the Gradescope course ID first.")
@@ -1272,9 +1444,14 @@ class App:
             if not client.is_logged_in():
                 raise GradescopeError("Not logged in to Gradescope.")
             subs, _ = build_roster(p)
-            actions = push_rubric(p, client, rubric, self.fresh_store(p).snapshot(), subs, commit=commit, log=job.log)
+            actions = push_rubric(p, client, rubric, self.fresh_store(p).snapshot(), subs, commit=commit, log=job.log,
+                                  cancel=job.cancel)
             for a in actions or ["Gradescope already has every rubric item."]:
                 job.log(a)
+            failed = [a for a in actions if "(NOT CREATED" in a]
+            if failed:
+                raise GradescopeError(f"{len(failed)} rubric item(s) could not be created (see above). Click “Create "
+                                      "missing items” again in a minute; items already created are not added twice.")
             return {"actions": actions, "commit": commit}
 
         return self.start_job("push-rubric", "Create rubric items on Gradescope" if commit else "Compare rubric with Gradescope", pid, fn)
@@ -1310,6 +1487,7 @@ ROUTES: list[tuple[str, re.Pattern, str]] = [
         ("PUT", r"/api/p/(?P<pid>\w+)/config", "save_config"),
         ("POST", r"/api/p/(?P<pid>\w+)/points", "set_points"),
         ("POST", r"/api/p/(?P<pid>\w+)/model", "set_model"),
+        ("POST", r"/api/p/(?P<pid>\w+)/harshness", "set_harshness"),
         ("GET", r"/api/p/(?P<pid>\w+)/material/(?P<name>\w+)", "get_material"),
         ("PUT", r"/api/p/(?P<pid>\w+)/material/(?P<name>\w+)", "put_material"),
         ("POST", r"/api/p/(?P<pid>\w+)/rubric/validate", "validate_rubric"),
@@ -1329,6 +1507,7 @@ ROUTES: list[tuple[str, re.Pattern, str]] = [
         ("POST", r"/api/p/(?P<pid>\w+)/grades/(?P<sid>[\w-]+)/(?P<qid>[\w.]+)/regrade", "regrade"),
         ("GET", r"/api/p/(?P<pid>\w+)/page/(?P<sid>[\w-]+)/(?P<fname>p\d+\.jpg)", "page_image"),
         ("POST", r"/api/p/(?P<pid>\w+)/report", "report"),
+        ("GET", r"/api/p/(?P<pid>\w+)/exam-scores", "exam_scores"),
         ("POST", r"/api/p/(?P<pid>\w+)/reveal", "reveal"),
         ("POST", r"/api/p/(?P<pid>\w+)/upload/plan", "upload_plan"),
         ("POST", r"/api/p/(?P<pid>\w+)/upload/commit", "upload_commit"),
@@ -1441,6 +1620,13 @@ class Handler(BaseHTTPRequestHandler):
             except ApiError as e:
                 return self._json(e.status, {"error": e.message})
             except FileNotFoundError as e:
+                return self._json(400, {"error": str(e)})
+            except ValueError as e:
+                from autograder.exam import ExamError  # e.g. an exam whose answers are not set
+
+                if not isinstance(e, ExamError):
+                    traceback.print_exc()
+                    return self._json(500, {"error": f"{e.__class__.__name__}: {e}"})
                 return self._json(400, {"error": str(e)})
             except Exception as e:
                 traceback.print_exc()

@@ -15,6 +15,7 @@ Structure::
               "comment": "...", "answer_found": true, "confidence": 0.9,
               "needs_review": false, "review_reason": "", "evidence": [...],
               "pages_used": [9, 10], "page_scope": "assigned", "model": "...", "graded_at": "...",
+              "harshness": "harsh" | "standard" | "angelic" (missing in older grades: standard),
               "rubric_sha256": "...", "override": null | {applied_item_ids, point_adjustment, comment,
                                                           by, at}
             }
@@ -114,6 +115,15 @@ def pending_review(q_result: dict) -> bool:
     if q_result.get("status") != "graded":
         return True
     return bool(q_result.get("needs_review")) and not q_result.get("override") and not q_result.get("reviewed")
+
+
+def other_harshness(data: dict, harshness: str) -> int:
+    """How many AI grades (not changed by a person) were made with another grading harshness.
+    Grades from before the setting existed were graded the standard way."""
+    return sum(
+        r.get("status") == "graded" and not r.get("override") and r.get("harshness", "standard") != harshness
+        for rec in data.get("submissions", {}).values() for r in rec.get("questions", {}).values()
+    )
 
 
 def effective(q_result: dict, rubric: Rubric, question_id: str) -> dict:

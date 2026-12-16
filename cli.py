@@ -7,8 +7,9 @@ import getpass
 import os
 import sys
 from pathlib import Path
+from typing import get_args
 
-from autograder.config import CONFIG_NAME, Project
+from autograder.config import CONFIG_NAME, Harshness, Project
 from autograder.rubric import Rubric, RubricError, fmt_pts
 
 
@@ -75,7 +76,7 @@ def cmd_init(args) -> int:
     except FileExistsError as e:
         print(f"{e} (use --force to overwrite).")
         return 1
-    from autograder.points import describe_mismatches, mismatches
+    from autograder.points import describe_mismatches, mismatches, undecided
 
     if args.model:
         try:
@@ -89,22 +90,76 @@ def cmd_init(args) -> int:
     if cfg.questions:
         print("Questions (from the Gradescope grades CSV):")
         for q in cfg.questions:
-            print(f"  Q{q.id}: {q.title} ({fmt_pts(q.points)} pts)")
+            print(f"  {_question_line(q)}")
+        if undecided(project):
+            print("Gradescope set no point values (every question is 1 pt there). After `autograder prepare`, give each "
+                  "problem its points with `autograder points 1=25 2=15`; `autograder run` has the AI choose the ones your "
+                  "rubric and solution don't state.")
         diff = mismatches(project)
         if diff:
-            print(f"Gradescope set no point values (every question is 1 pt there), so each problem is worth "
-                  f"{fmt_pts(cfg.questions[0].points)} pts here. Change them with `autograder points` "
-                  f"(e.g. `autograder points 1=25 2=15`).\n"
-                  f"Before uploading, set the same values in Gradescope (Edit Outline): {describe_mismatches(diff)}.")
+            print(f"Before uploading, set the same values in Gradescope (Edit Outline): {describe_mismatches(diff)}.")
     print(f"\nNext: put the problem statement in {project.resolve(cfg.inputs.problems)} (and the solution /"
           " rubric if you have them), then run `autograder prepare`.")
     return 0
 
 
+def cmd_init_exam(args) -> int:
+    from autograder.exam import ExamError, list_exams
+    from autograder.project_init import init_exam_project
+
+    try:
+        project = init_exam_project(
+            Path(args.dir), answers=args.answers, exam_files=args.exam, pages_per_exam=args.pages_per_exam,
+            course=args.course or "", exam=args.name or "", level=args.level, scoring=args.scoring,
+            solutions=args.solutions, rubric=args.rubric, students=args.students, force=args.force,
+            default_points=args.points,
+        )
+    except FileExistsError as e:
+        print(f"{e} (use --force to overwrite).")
+        return 1
+    except ValueError as e:
+        print(f"Error: {e}")
+        return 1
+    if args.model:
+        try:
+            _set_model(project, args.model)
+        except ValueError as e:
+            print(f"Error: {e} (the exam was created with the default model)")
+            return 1
+        project.save()
+    print(f"Created exam {project.title} in {project.root} (grading model: {project.config.grading.model})")
+    try:
+        exams = list_exams(project)
+        print(f"Student answers: {len(exams)} exam(s) found in {project.config.exam.answers}"
+              + (f" ({project.config.exam.pages_per_exam} pages each)" if project.config.exam.pages_per_exam else ""))
+    except (ExamError, FileNotFoundError) as e:
+        print(f"warning: {e}")
+    print("\nNext: `autograder prepare` (reads the problems and points from the exam, writes whatever solution or rubric "
+          "is missing, and reads each student's name and UID into materials/students.csv), then `autograder grade` "
+          "and `autograder report` (results/exam_scores.csv). Or all at once: `autograder run`.")
+    return 0
+
+
+def _no_gradescope_for_exams(project: Project) -> bool:
+    if project.is_exam:
+        print("This is an exam: its scores go to results/exam_scores.csv (`autograder report`), not to Gradescope.")
+        return True
+    return False
+
+
 # -------------------------------------------------------------------------------------- points
+def _question_line(q) -> str:
+    """'Q1: Title (25 pts, chosen by AI)'"""
+    from autograder.points import SOURCE_WORDS
+
+    if q.points_from == "default":
+        return f"Q{q.id}: {q.title} (points not set yet)"
+    return f"Q{q.id}: {q.title} ({fmt_pts(q.points)} pts" + (f", {SOURCE_WORDS[q.points_from]}" if q.points_from else "") + ")"
+
+
 def cmd_points(args) -> int:
     """Show the problems' points, or set them (rescaling rubric.md and the grades)."""
-    from autograder.points import describe_mismatches, mismatches, parse_assignments, set_points, summary_lines
+    from autograder.points import describe_mismatches, mismatches, parse_assignments, set_points, summary_lines, undecided
 
     project = _project(args)
     qs = project.config.questions
@@ -123,10 +178,13 @@ def cmd_points(args) -> int:
             print(line)
         if res["changed"]:
             print()
-    total = sum(q.points for q in qs)
     for q in qs:
-        print(f"  Q{q.id}: {q.title} ({fmt_pts(q.points)} pts)")
-    print(f"  Total: {fmt_pts(total)} pts")
+        print(f"  {_question_line(q)}")
+    open_points = undecided(project)
+    if open_points:
+        print(f"  Each problem without points counts {fmt_pts(open_points[0].points)} pts until you set them.")
+    else:
+        print(f"  Total: {fmt_pts(sum(q.points for q in qs))} pts")
     diff = mismatches(project)
     if diff and not args.values:
         print(f"\nGradescope differs: {describe_mismatches(diff)}. Set the values in Gradescope's Edit Outline "
@@ -165,6 +223,12 @@ def _set_model(project: Project, name: str, purpose: str = "grade") -> None:
                 g.base_url = None  # an API address belongs to one provider
             g.provider, g.model = provider, model
     project.config = ProjectConfig.model_validate(project.config.model_dump(mode="json"))
+
+
+def _add_harshness(sp) -> None:
+    sp.add_argument("--harshness", choices=get_args(Harshness),
+                    help="how strictly to grade, for this run only: harsh, standard, or angelic (a correct final answer "
+                         "gets full points); default: grading.harshness in autograder.yaml (angelic)")
 
 
 def _price(p) -> str:
@@ -222,7 +286,7 @@ def cmd_model(args) -> int:
 
 # ------------------------------------------------------------------------------------- prepare
 def cmd_prepare(args) -> int:
-    from autograder.materials import check_materials, prepare
+    from autograder.materials import check_materials, material_label, prepare
 
     project = _project(args)
     _use_model(project, args.model, "prepare")
@@ -238,9 +302,10 @@ def cmd_prepare(args) -> int:
             print(f"API usage: {llm.usage.requests} requests" + (f", about ${c:.2f}" if c is not None else ""))
         return 1
     for k, v in done.items():
-        print(f"materials/{k}.md: {v}")
+        print(f"{material_label(project, k)}: {v}")
     if not done:
-        print("All materials already exist (use --regenerate problems,solution,rubric to redo some).")
+        print("All materials already exist (use --regenerate problems,solution,rubric"
+              + (",students" if project.is_exam else "") + " to redo some).")
     if done and llm.usage.requests:
         c = llm.cost()
         print(f"API usage: {llm.usage.requests} requests" + (f", about ${c:.2f}" if c is not None else ""))
@@ -275,13 +340,13 @@ def cmd_import_rubric(args) -> int:
 
 # ------------------------------------------------------------------------------ status/approve
 def cmd_status(args) -> int:
-    from autograder.materials import approval_file, approval_status, check_materials
+    from autograder.materials import approval_file, approval_status, check_materials, material_label, materials_for
 
     project = _project(args)
-    print(f"Project: {project.title}  ({project.root})")
-    for name in ("problems", "solution", "rubric"):
+    print(f"Project: {project.title}  ({project.root})" + ("  [exam]" if project.is_exam else ""))
+    for name in materials_for(project):
         p = project.material(name)
-        print(f"  materials/{name}.md: {'present' if p.exists() else 'MISSING'}")
+        print(f"  {material_label(project, name)}: {'present' if p.exists() else 'MISSING'}")
     errors, warnings = check_materials(project)
     for e in errors:
         print(f"  error: {e}")
@@ -300,15 +365,19 @@ def cmd_status(args) -> int:
         print("  not approved (optional; grading does not need it)")
     g = project.config.grading
     print(f"  AI model: {g.provider} / {g.model} (effort {g.effort})")
+    print(f"  grading harshness: {g.harshness}")
     if project.grades_path.exists():
         from autograder.results import GradeStore
 
         store = GradeStore(project.grades_path)
         n = sum(len(s["questions"]) for s in store.submissions.values())
-        from autograder.results import pending_review
+        from autograder.results import other_harshness, pending_review
 
         flagged = sum(1 for s in store.submissions.values() for q in s["questions"].values() if pending_review(q))
         print(f"  grades: {len(store.submissions)} submissions, {n} question grades, {flagged} awaiting review")
+        other = other_harshness(store.data, g.harshness)
+        if other:
+            print(f"  {other} of them were graded with another harshness; `autograder grade --force` regrades")
     return 0
 
 
@@ -339,16 +408,25 @@ def cmd_roster(args) -> int:
 
     project = _project(args)
     subs, selected, missing, sections = _selection(project, args)
-    print("Submissions per section: " + ", ".join(f"{k}: {v}" for k, v in section_counts(subs).items()))
+    what = "exams" if project.is_exam else "submissions"
+    print(f"{what.capitalize()} per section: " + ", ".join(f"{k}: {v}" for k, v in section_counts(subs).items()))
     if sections:
         print(f"Selected sections: {', '.join(sections)}" + (" (+ students without a section)" if args.include_unassigned else ""))
-    print(f"\n{'Student':34} {'Section':8} {'Submission':11} {'Late (h)':>8}  PDF")
-    for s in selected:
-        late = f"{s.lateness_hours:.1f}" if s.lateness_seconds else ""
-        print(f"{s.display_name[:34]:34} {','.join(s.sections) or '-':8} {s.submission_id:11} {late:>8}  {'yes' if s.pdf_path else 'MISSING'}")
-    print(f"\n{len(selected)} of {len(subs)} submissions selected.")
+    if project.is_exam:
+        if not project.material("students").exists():
+            print("materials/students.csv does not exist yet: `autograder prepare` reads the names from the exams.")
+        print(f"\n{'Student':34} {'Section':8} {'UID':12}  Exam file")
+        for s in selected:
+            print(f"{s.display_name[:34]:34} {','.join(s.sections) or '-':8} {','.join(s.uids)[:12] or '-':12}  {s.source}")
+    else:
+        print(f"\n{'Student':34} {'Section':8} {'Submission':11} {'Late (h)':>8}  PDF")
+        for s in selected:
+            late = f"{s.lateness_hours:.1f}" if s.lateness_seconds else ""
+            print(f"{s.display_name[:34]:34} {','.join(s.sections) or '-':8} {s.submission_id:11} {late:>8}  {'yes' if s.pdf_path else 'MISSING'}")
+    print(f"\n{len(selected)} of {len(subs)} {what} selected.")
     if missing:
-        print("No submission: " + ", ".join(f"{m.name} ({','.join(m.sections) or '-'})" for m in missing))
+        print(("No exam: " if project.is_exam else "No submission: ")
+              + ", ".join(f"{m.name} ({','.join(m.sections) or '-'})" for m in missing))
     return 0
 
 
@@ -360,6 +438,8 @@ def cmd_grade(args) -> int:
 
     project = _project(args)
     _use_model(project, args.model)
+    if args.harshness:
+        project.config.grading.harshness = args.harshness
     ok, reasons = grading_gate(project)
     if not ok:
         print("Cannot grade yet:")
@@ -376,7 +456,7 @@ def cmd_grade(args) -> int:
     for s in skipped:
         print(f"skip: {s}")
     print(f"{len(selected)} submissions selected" + (f" (sections {', '.join(sections)})" if sections else "")
-          + f"; {len(jobs)} question grades to do.")
+          + f"; {len(jobs)} question grades to do. Harshness: {project.config.grading.harshness}.")
     if not jobs:
         print("Nothing to grade (already graded; use --force to regrade).")
         return 0
@@ -395,14 +475,18 @@ def cmd_grade(args) -> int:
     c = llm.cost()
     print(f"\nDone: {counts['graded']} graded, {counts['flagged']} flagged for review, {counts['errors']} errors."
           + (f" API cost about ${c:.2f}." if c is not None else ""))
-    print("Run `autograder report` to look at the grades (reviewing the flagged ones is optional) and "
-          "`autograder gradescope upload` to put them on Gradescope.")
+    if project.is_exam:
+        print("Run `autograder report` to write results/exam_scores.csv and report.html (reviewing the flagged "
+              "grades first is optional).")
+    else:
+        print("Run `autograder report` to look at the grades (reviewing the flagged ones is optional) and "
+              "`autograder gradescope upload` to put them on Gradescope.")
     return 0 if counts["errors"] == 0 else 2
 
 
 # -------------------------------------------------------------------------------------- report
 def cmd_report(args) -> int:
-    from autograder.report import collect, comparison, write_csv, write_html
+    from autograder.report import collect, comparison, write_reports
     from autograder.results import GradeStore
 
     project = _project(args)
@@ -413,11 +497,16 @@ def cmd_report(args) -> int:
     store = GradeStore(project.grades_path)
     subs, selected, _, _ = _selection(project, args)
     rows = collect(project, rubric, store, selected)
-    csv_path = project.results_dir / "grades.csv"
-    html_path = project.results_dir / "report.html"
-    write_csv(project, rubric, rows, csv_path)
-    write_html(project, rubric, store, rows, html_path)
+    csv_path, html_path = write_reports(project, rubric, store, rows)
     print(f"Wrote {csv_path}\nWrote {html_path}")
+    if project.is_exam:
+        from autograder.report import exam_table
+
+        table = exam_table(rubric, collect(project, rubric, store, subs), subs)
+        incomplete = table["incomplete"]
+        print(f"{len(table['rows'])} exam(s) in the score sheet." + (
+            f" Not every problem is graded for {len(incomplete)} of them ({', '.join(incomplete[:5])}"
+            f"{' …' if len(incomplete) > 5 else ''}); their total is left empty." if incomplete else ""))
     comp = comparison(rubric, rows)
     if comp and comp["total"]:
         t = comp["total"]
@@ -533,6 +622,8 @@ def cmd_gs_upload(args) -> int:
     from autograder.upload import build_plan, execute_plan, save_plan
 
     project = _project(args)
+    if _no_gradescope_for_exams(project):
+        return 1
     rubric = _rubric(project)
     store = GradeStore(project.grades_path)
     _, selected, _, sections = _selection(project, args)
@@ -585,6 +676,8 @@ def cmd_gs_push_rubric(args) -> int:
     from autograder.upload import push_rubric
 
     project = _project(args)
+    if _no_gradescope_for_exams(project):
+        return 1
     rubric = _rubric(project)
     client = _gs_client(project)
     if not client.is_logged_in():
@@ -615,13 +708,22 @@ def cmd_run(args) -> int:
     project = _project(args)
     _use_model(project, args.model)
     _use_model(project, args.materials_model, "prepare")
+    if args.harshness:
+        project.config.grading.harshness = args.harshness
+    if project.is_exam:
+        args.no_upload = True
     opts = OneClickOptions(
         sections=_csv_list(args.sections) if args.sections else None, include_unassigned=args.include_unassigned,
         students=_csv_list(args.students), questions=_csv_list(args.questions), workers=args.workers,
         upload=not args.no_upload, upload_comments=args.comments, overwrite=args.overwrite,
         create_rubric_items=not args.no_create_rubric_items, adjustment_only=args.adjustment_only,
+        no_answer=args.no_answer,
     )
-    _, selected = select(project, opts)
+    try:
+        _, selected = select(project, opts)
+    except ValueError as e:  # exam: no answers yet
+        print(f"Error: {e}")
+        return 1
     if not selected:
         print("No submissions match the selection.")
         return 1
@@ -635,10 +737,14 @@ def cmd_run(args) -> int:
             print("Not logged in to Gradescope. Run `autograder gradescope login` first, or add --no-upload.")
             return 1
     g = project.config.grading
-    print(f"One-Click Grading: {len(selected)} submission(s), graded by {g.model}"
+    print(f"One-Click Grading: {len(selected)} {'exam' if project.is_exam else 'submission'}(s), graded by {g.model}, harshness {g.harshness}"
           + (f"; materials written by {g.prepare_model}." if g.prepare_model else "."))
-    print("Materials that are missing are created, every selected question is graded, nothing is reviewed by a "
-          "human" + (", and the grades are written to Gradescope." if opts.upload else ". Nothing is uploaded."))
+    if project.is_exam:
+        print("Materials that are missing are created (with the students' names), every selected problem is graded, "
+              "nothing is reviewed by a human, and the scores are written to results/exam_scores.csv.")
+    else:
+        print("Materials that are missing are created, every selected question is graded, nothing is reviewed by a "
+              "human" + (", and the grades are written to Gradescope." if opts.upload else ". Nothing is uploaded."))
     if not args.yes and not _confirm("Start? [y/N] "):
         return 1
     llm = _llm(project)
@@ -652,6 +758,8 @@ def cmd_run(args) -> int:
             print(f"API usage ({x.model}): {x.usage.requests} requests" + (f", about ${c:.2f}" if c is not None else ""))
         return 1
     up = res["steps"].get("upload")
+    if project.is_exam and res["steps"].get("report"):
+        print(f"Scores: {res['steps']['report']['csv']}")
     return 0 if not up or up.get("failed", 0) == 0 else 2
 
 
@@ -664,7 +772,7 @@ def cmd_gui(args) -> int:
 
 # ---------------------------------------------------------------------------------------- main
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="autograder", description="AI-assisted grading of Gradescope homework.")
+    p = argparse.ArgumentParser(prog="autograder", description="AI-assisted grading of Gradescope homework and scanned exams.")
     p.add_argument("-p", "--project", default=".", help="project folder (default: current folder)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -691,8 +799,30 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--force", action="store_true")
     sp.add_argument("--model", help="grading model (id or short name, e.g. opus, sonnet, astra); default Claude Opus 5.5")
     sp.add_argument("--points", type=float, default=None,
-                    help="points per problem when Gradescope set none (every question 1 pt in the CSV); default 20")
+                    help="points for every problem when Gradescope set none; default: set them after `prepare`")
     sp.set_defaults(func=cmd_init)
+
+    sp = sub.add_parser("init-exam", help="create an exam project: scanned answers in, exam_scores.csv out",
+                        description="Exam mode: grade scanned exams like homework, but write the scores to "
+                                    "results/exam_scores.csv (name, section, UID, each problem, total) instead of "
+                                    "uploading them to Gradescope. Only --exam and --answers are needed.")
+    sp.add_argument("dir")
+    sp.add_argument("--exam", nargs="+", required=True, help="the exam itself (PDF, images, LaTeX, Markdown or text)")
+    sp.add_argument("--answers", required=True,
+                    help="the students' answers: a folder or .zip with one PDF per student, or one PDF of every exam "
+                         "(then give --pages-per-exam)")
+    sp.add_argument("--pages-per-exam", type=int, help="pages per student when --answers is one combined PDF")
+    sp.add_argument("--students", nargs="*", help="class list CSV (name, UID, section), optional")
+    sp.add_argument("--solutions", nargs="*", help="solution file(s), optional")
+    sp.add_argument("--rubric", nargs="*", help="rubric file(s), optional")
+    sp.add_argument("--course", help='e.g. "PHYS 580"')
+    sp.add_argument("--name", help='the exam\'s name, e.g. "Midterm 1"')
+    sp.add_argument("--level", choices=["undergraduate", "graduate"], default="graduate")
+    sp.add_argument("--scoring", choices=["negative", "positive"], default="negative")
+    sp.add_argument("--points", type=float, default=None, help="points for every problem whose points the exam does not print; default: set them after `prepare`")
+    sp.add_argument("--model", help="grading model (id or short name); default Claude Opus 5.5")
+    sp.add_argument("--force", action="store_true")
+    sp.set_defaults(func=cmd_init_exam)
 
     sp = sub.add_parser("points", help="show or set how many points each problem is worth",
                         description="Show the problems' points, or set them: `autograder points 20` (every problem) "
@@ -711,7 +841,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_model)
 
     sp = sub.add_parser("prepare", help="create problems.md, solution.md and rubric.md (AI fills in what is missing)")
-    sp.add_argument("--regenerate", help="comma-separated materials to redo: problems,solution,rubric")
+    sp.add_argument("--regenerate", help="comma-separated materials to redo: problems,solution,rubric (exams: also students)")
     sp.add_argument("--model", help="model for this run only (id or short name, e.g. fable); default: the materials model")
     sp.set_defaults(func=cmd_prepare)
 
@@ -739,6 +869,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--workers", type=int)
     sp.add_argument("--dry-run", action="store_true", help="show what would be graded and a cost estimate")
     sp.add_argument("--model", help="model for this run only (id or short name, e.g. sonnet); default: the grading model")
+    _add_harshness(sp)
     sp.add_argument("-y", "--yes", action="store_true")
     sp.set_defaults(func=cmd_grade)
 
@@ -769,7 +900,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-create-rubric-items", action="store_true",
                     help="do not add rubric.md items that are missing on Gradescope (those grades are then not uploaded)")
     sp.add_argument("--adjustment-only", action="store_true", help="use point adjustments + comments instead of rubric items")
+    sp.add_argument("--no-answer", choices=["full", "hold"],
+                    help="where the AI found no answer: full = give full score, hold = leave it for you (not uploaded); "
+                         "default: grading.one_click_no_answer (full)")
     sp.add_argument("--model", help="grading model for this run only (id or short name)")
+    _add_harshness(sp)
     sp.add_argument("--materials-model", help="model that writes missing materials, for this run only")
     sp.add_argument("--comments", dest="comments", action="store_true", default=None, help="post comments to students")
     sp.add_argument("--no-comments", dest="comments", action="store_false", help="do not post comments")
@@ -814,6 +949,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.func(args) or 0
     except FileNotFoundError as e:
+        print(f"Error: {e}")
+        return 1
+    except ValueError as e:  # e.g. an exam whose answers are not set or not readable
+        from autograder.exam import ExamError
+
+        if not isinstance(e, ExamError):
+            raise
         print(f"Error: {e}")
         return 1
     except KeyboardInterrupt:
